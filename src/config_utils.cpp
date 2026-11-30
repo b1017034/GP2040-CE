@@ -1548,6 +1548,11 @@ void ConfigUtils::initUnsetPropertiesWithDefaults(Config& config)
     INIT_UNSET_PROPERTY(config.addonOptions.hmlAnalogOptions, psActiveHigh, HML_ANALOG_PS_ACTIVE_HIGH);
     INIT_UNSET_PROPERTY(config.addonOptions.hmlAnalogOptions, ltAdcPin, HML_ANALOG_LT_ADC_PIN);
     INIT_UNSET_PROPERTY(config.addonOptions.hmlAnalogOptions, rtAdcPin, HML_ANALOG_RT_ADC_PIN);
+#if defined(HML_ANALOG_LT_ADC_PIN) && HML_ANALOG_LT_ADC_PIN == 29
+    // Earlier HML builds saved L2 on GPIO26, which carries no trigger signal
+    if (config.addonOptions.hmlAnalogOptions.ltAdcPin == 26)
+        config.addonOptions.hmlAnalogOptions.ltAdcPin = 29;
+#endif
     INIT_UNSET_PROPERTY(config.addonOptions.hmlAnalogOptions, l3Pin, HML_ANALOG_L3_PIN);
     INIT_UNSET_PROPERTY(config.addonOptions.hmlAnalogOptions, r3Pin, HML_ANALOG_R3_PIN);
     INIT_UNSET_PROPERTY(config.addonOptions.hmlAnalogOptions, chL3, HML_ANALOG_CH_L3);

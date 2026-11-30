@@ -47,8 +47,10 @@
 // ch4 also carries R3 (~16400 pressed) via a resistor ladder, so the PS
 // threshold must sit below that level (PS pressed reads ~29)
 #define HML_ANALOG_PS_THRESHOLD 8000
-// Analog triggers on RP2040 ADC (from stock firmware analysis)
-#define HML_ANALOG_LT_ADC_PIN 26
+// Analog triggers on RP2040 ADC: L2 = GPIO29 (ADC3), R2 = GPIO28 (ADC2), as in
+// the stock pin map. Measured: both idle at ~2050 (mid-rail) and read ~15 fully
+// pressed. GPIO26 is not a trigger (it idles near the rail).
+#define HML_ANALOG_LT_ADC_PIN 29
 #define HML_ANALOG_RT_ADC_PIN 28
 // Stick clicks are ANALOG, on ADS8332 channels shared with other buttons via
 // resistor ladders (live-identified): ch3 = L3 (~16460 pressed, 65518 idle),
@@ -61,7 +63,7 @@
 #define HML_ANALOG_PS_THRESHOLD_LADDER 8000
 
 // Trigger calibration: raw ADC counts at rest / fully pressed (pressed pulls low)
-#define HML_TRIGGER_LT_IDLE 4060
+#define HML_TRIGGER_LT_IDLE 2050
 #define HML_TRIGGER_LT_PRESSED 20
 #define HML_TRIGGER_RT_IDLE 2057
 #define HML_TRIGGER_RT_PRESSED 20
