@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "drivers/shared/HMLConfigChannel.h"
 
 #include <string.h>
@@ -76,6 +77,10 @@ static const ParamDef stickParams[] = {
     P_ARRAY (HMLStickOptions, 43, angleMapOut100, PK_I32, 16),
     P_ARRAY (HMLStickOptions, 44, angleMapDz100, PK_U32, 16),
     P_SCALAR(HMLStickOptions, 45, angleMapEnable, PK_U32),
+    P_ARRAY (HMLStickOptions, 46, curvesX, PK_U32, 40),
+    P_ARRAY (HMLStickOptions, 47, curvesY, PK_U32, 40),
+    P_ARRAY (HMLStickOptions, 48, curvesCount, PK_U32, 4),
+    P_SCALAR(HMLStickOptions, 49, oversampling, PK_U32),
 };
 
 static const ParamDef globalParams[] = {
@@ -301,7 +306,7 @@ void handleSet(const uint8_t *buffer, uint16_t bufsize) {
     }
     case 0x05: { // SET_INPUT_MODE: persist and reboot into the new driver
         if (bufsize < 2) return;
-        if (buffer[1] > INPUT_MODE_P5GENERAL) return;
+        if (!isSelectableInputMode(buffer[1])) return;
         GamepadOptions &gamepadOptions = Storage::getInstance().getGamepadOptions();
         gamepadOptions.inputMode = (InputMode)buffer[1];
         EventManager::getInstance().triggerEvent(new GPStorageSaveEvent(true, true));
@@ -374,6 +379,37 @@ uint16_t handleGet(uint8_t *buffer, uint16_t reqlen) {
             buffer[37] = ads->hwCs ? 1 : 0;
             buffer[38] = ads->stitch ? 1 : 0;
         }
+        // v4: pipeline timing (us, little-endian u16)
+        put16(buffer + 40, HMLAnalogAddon::timing.loopAvgUs);
+        put16(buffer + 42, HMLAnalogAddon::timing.loopMaxUs);
+        put16(buffer + 44, HMLAnalogAddon::timing.acquireUs);
+        put16(buffer + 46, HMLAnalogAddon::timing.ageUs);
+        if (HMLAnalogAddon::instance != nullptr && HMLAnalogAddon::instance->getAds() != nullptr) {
+            ADS8332 *ads = HMLAnalogAddon::instance->getAds();
+            put32(buffer + 48, (int32_t)ads->outlierFrames);
+            put32(buffer + 52, (int32_t)ads->spikes);
+            buffer[56] = ADS8332_MEDIAN_WINDOW;
+        }
+        break;
+    }
+    case 0x06: { // STICKVEC: pre-curve stick vectors (angle calibration)
+        buffer[0] = 0x06;
+        buffer[1] = HMLAnalogAddon::rawValid ? 1 : 0;
+        for (int i = 0; i < 2; i++) {
+            float x = std::clamp(HMLAnalogAddon::preCurveX[i], -1.0f, 1.0f);
+            float y = std::clamp(HMLAnalogAddon::preCurveY[i], -1.0f, 1.0f);
+            put16(buffer + 2 + i * 4, (uint16_t)(int16_t)(x * 32767.0f));
+            put16(buffer + 4 + i * 4, (uint16_t)(int16_t)(y * 32767.0f));
+        }
+        break;
+    }
+    case 0x05: { // USBSTATS: report scheduler timing, last 1s window (u16 us / counts)
+        buffer[0] = 0x05;
+        const HMLTimingStats &t = HMLAnalogAddon::timing;
+        const uint16_t v[] = { t.usbFrames, t.usbReads, t.usbPhaseAvgUs, t.usbPhaseMinUs, t.usbPhaseMaxUs,
+                               t.usbArmAgeAvgUs, t.usbArmAgeMaxUs, t.usbDataAgeAvgUs, t.usbDataAgeMaxUs,
+                               t.usbReplaced, t.usbDeferred, t.loopAvgUs, t.loopMaxUs, t.acquireUs };
+        for (size_t i = 0; i < sizeof(v) / sizeof(v[0]); i++) put16(buffer + 1 + i * 2, v[i]);
         break;
     }
     case 0x04: { // HOST: controller on the USB host + gate-calibration state

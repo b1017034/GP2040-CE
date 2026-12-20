@@ -71,7 +71,7 @@ class GamepadUSBHostListener : public USBListener {
         uint8_t _controller_instance;
         GPHost * _controller_host;
         bool _host_is_generic = false;
-        uint32_t _next_update;
+        uint32_t _last_update;
 };
 
 #endif

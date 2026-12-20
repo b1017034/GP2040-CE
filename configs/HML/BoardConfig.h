@@ -37,15 +37,20 @@
 
 // ---- HML Analog addon: ADS8332 sticks + analog PS button + ADC triggers ----
 #define HML_ANALOG_ENABLED 1
-// ADS8332 channel assignment (adjustable live in webconfig)
-#define HML_ANALOG_CH_LX 0
+// ADS8332 channel assignment (adjustable live in webconfig). Verified on
+// hardware: LX=ch2 LY=ch1 RX=ch6 RY=ch5, PS on ch4 (active-low).
+#define HML_ANALOG_CH_LX 2
 #define HML_ANALOG_CH_LY 1
-#define HML_ANALOG_CH_RX 2
-#define HML_ANALOG_CH_RY 3
+#define HML_ANALOG_CH_RX 6
+#define HML_ANALOG_CH_RY 5
 #define HML_ANALOG_CH_PS 4
-#define HML_ANALOG_PS_THRESHOLD 32768
-// Analog triggers on RP2040 ADC (from stock firmware analysis)
-#define HML_ANALOG_LT_ADC_PIN 26
+// ch4 also carries R3 (~16400 pressed) via a resistor ladder, so the PS
+// threshold must sit below that level (PS pressed reads ~29)
+#define HML_ANALOG_PS_THRESHOLD 8000
+// Analog triggers on RP2040 ADC: L2 = GPIO29 (ADC3), R2 = GPIO28 (ADC2), as in
+// the stock pin map. Measured: both idle at ~2050 (mid-rail) and read ~15 fully
+// pressed. GPIO26 is not a trigger (it idles near the rail).
+#define HML_ANALOG_LT_ADC_PIN 29
 #define HML_ANALOG_RT_ADC_PIN 28
 // Stick clicks are ANALOG, on ADS8332 channels shared with other buttons via
 // resistor ladders (live-identified): ch3 = L3 (~16460 pressed, 65518 idle),
@@ -58,7 +63,7 @@
 #define HML_ANALOG_PS_THRESHOLD_LADDER 8000
 
 // Trigger calibration: raw ADC counts at rest / fully pressed (pressed pulls low)
-#define HML_TRIGGER_LT_IDLE 4060
+#define HML_TRIGGER_LT_IDLE 2050
 #define HML_TRIGGER_LT_PRESSED 20
 #define HML_TRIGGER_RT_IDLE 2057
 #define HML_TRIGGER_RT_PRESSED 20
@@ -66,13 +71,13 @@
 #define HML_TRIGGER_DIGITAL_PERCENT 40
 
 // Boot combos: hold button while plugging in to select input mode
-// B2 (right face) = XInput, B4 (top face) = PS4, R2 = P5 General (PS5)
-#define DEFAULT_INPUT_MODE_R2 INPUT_MODE_P5GENERAL
+// B2 (right face) = XInput, B4 (top face) = PS4, R2 = PS5 (P5General dongle)
+#define DEFAULT_INPUT_MODE_R2 INPUT_MODE_PS5
 
 // USB host port for the PS5 auth dongle (VID 0x2B81 PID 0x0101), wiring taken
 // from stock GNS firmware defaults: D+ = GPIO6, D- = GPIO7, no 5V enable pin.
-// P5General mode signs every report through the dongle, so without this the
-// mode sends nothing at all.
+// PS5 mode signs every report through the dongle; without it the console
+// never authenticates the controller.
 #define USB_PERIPHERAL_ENABLED 1
 #define USB_PERIPHERAL_PIN_DPLUS 6
 #define USB_PERIPHERAL_PIN_ORDER 0
@@ -80,10 +85,9 @@
 // Lightbar RGB LED = a single WS2812 on GPIO20 (from stock GNS firmware config
 // defaults: ledOptions.dataPin=20). We drive it through a dedicated HML path
 // (HMLAnalogAddon), NOT the generic NeoPico/player-LED addon, because that path
-// zeroes the lightbar via the player-LED level + animation-brightness gates and
-// its ws2812 lands on pio0/sm0 which the PS5 dongle's Pico-PIO-USB host already
-// claims for TX. The dedicated path uses pio1/sm1 (USB uses pio0/sm0 + pio1/sm0)
-// and reads the console-sent color straight out of auxState.statusLight.
+// zeroes the lightbar via the player-LED level + animation-brightness gates.
+// The dedicated path uses pio1/sm1 (the Pico-PIO-USB host for the PS5 dongle
+// owns pio0/sm0-2) and shows the user-configured lightbarColor.
 #define HML_LIGHTBAR_ENABLED true
 #define HML_LIGHTBAR_PIN 20
 #define HML_LIGHTBAR_BRIGHTNESS 128

@@ -1,4 +1,5 @@
 #include "addons/hml_analog.h"
+#include "drivers/shared/USBReportScheduler.h"
 #include "storagemanager.h"
 #include "peripheralmanager.h"
 #include "eventmanager.h"
@@ -9,19 +10,23 @@
 #include "pico/time.h"
 #include <cmath>
 #include <algorithm>
+#include <cstring>
 
 uint16_t HMLAnalogAddon::rawChannels[ADS8332_CHANNEL_COUNT] = {0};
 uint16_t HMLAnalogAddon::rawAdc[2] = {0};
 bool HMLAnalogAddon::rawValid = false;
 HMLAnalogAddon* HMLAnalogAddon::instance = nullptr;
+HMLTimingStats HMLAnalogAddon::timing;
+float HMLAnalogAddon::preCurveX[2] = {0.0f, 0.0f};
+float HMLAnalogAddon::preCurveY[2] = {0.0f, 0.0f};
 
-// Sensitivity curve presets (percent in/out), Firebird-compatible
-static const uint8_t CURVE_PRESETS[5][3][2] = {
-    {{30,30},{70,70},{100,100}},   // 0 linear
-    {{60,30},{90,80},{100,100}},   // 1 slow start
-    {{30,60},{70,90},{100,100}},   // 2 quick start
-    {{20,80},{60,95},{100,100}},   // 3 instant
-    {{30,25},{70,75},{100,100}},   // 4 smooth start
+// Sensitivity curve presets (fraction in/out), Firebird-compatible
+static const float CURVE_PRESETS[5][3][2] = {
+    {{0.30f,0.30f},{0.70f,0.70f},{1.0f,1.0f}},   // 0 linear
+    {{0.60f,0.30f},{0.90f,0.80f},{1.0f,1.0f}},   // 1 slow start
+    {{0.30f,0.60f},{0.70f,0.90f},{1.0f,1.0f}},   // 2 quick start
+    {{0.20f,0.80f},{0.60f,0.95f},{1.0f,1.0f}},   // 3 instant
+    {{0.30f,0.25f},{0.70f,0.75f},{1.0f,1.0f}},   // 4 smooth start
 };
 
 // Two stick sources share this add-on, picked by what the board actually has:
@@ -68,23 +73,25 @@ void HMLAnalogAddon::setup() {
 
     lightbarSetup();
 
-    lastMicros = to_us_since_boot(get_absolute_time());
-    lastSampleMicros = lastMicros;
+    lastProcessUs = time_us_32();
+    acquireEndUs = lastProcessUs;
+    timingWindowUs = lastProcessUs;
 }
 
 // One WS2812 lightbar showing a fixed user-configured color. This avoids the
 // generic NeoPico/player-LED path, whose animation-brightness and per-player
 // level gates zero the pixel.
-// PIO placement: Pico-PIO-USB (PS5 dongle host) uses pio0/sm0 for TX and
-// pio1/sm0 (RX) + pio1/sm1 (EOP detect). Claiming pio1/sm1 kills the host's
-// EOP state machine - the dongle then never authenticates and the PS5 drops
-// the controller - so the lightbar lives on pio0/sm1 instead.
+// PIO placement: Pico-PIO-USB (PS5 dongle host) runs single-PIO on pio0
+// (sm0 TX, sm1 RX, sm2 EOP; see peripheral_usb.cpp). Claiming any of those
+// kills the host - the dongle then never authenticates and the PS5 drops the
+// controller. The generic NeoPico addon uses pio1/sm0, so the lightbar takes
+// pio1/sm1.
 void HMLAnalogAddon::lightbarSetup() {
     const HMLAnalogOptions& opts = Storage::getInstance().getAddonOptions().hmlAnalogOptions;
     if (!opts.lightbarEnabled || opts.lightbarPin < 0 || opts.lightbarPin >= 30)
         return;
     lightbar = new NeoPico();
-    lightbar->Setup(opts.lightbarPin, 1, LED_FORMAT_GRB, pio0, 1);
+    lightbar->Setup(opts.lightbarPin, 1, LED_FORMAT_GRB, pio1, 1);
     lightbar->Off(); // start dark
 }
 
@@ -126,11 +133,17 @@ void HMLAnalogAddon::lightbarUpdate() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Stick pipeline. Everything below runs every loop, so it lives in RAM
+// (__not_in_flash_func): with the firmware far larger than the 16KB XIP
+// cache, flash-resident hot code takes cache-miss stalls of several us.
+// ---------------------------------------------------------------------------
+
 // Map raw ADC to normalized -1..1 using min/center/max calibration
-float HMLAnalogAddon::calibrate(uint16_t raw, uint32_t mn, uint32_t ctr, uint32_t mx) {
+static float __not_in_flash_func(calibrate)(uint16_t raw, uint32_t mn, uint32_t ctr, uint32_t mx) {
     if (mx <= mn || ctr <= mn || mx <= ctr) {
         // Uncalibrated: assume full range, center at midpoint
-        return ((float)raw - 32768.0f) / 32768.0f;
+        return ((float)raw - 32768.0f) * (1.0f / 32768.0f);
     }
     float v;
     if (raw >= ctr) {
@@ -142,31 +155,29 @@ float HMLAnalogAddon::calibrate(uint16_t raw, uint32_t mn, uint32_t ctr, uint32_
 }
 
 // Piecewise-linear sensitivity curve on stick magnitude (0..1 in, 0..1 out)
-float HMLAnalogAddon::applyCurve(float mag, const void* stickOptsV) {
-    const HMLStickOptions& s = *(const HMLStickOptions*)stickOptsV;
-    float px = 0.0f, py = 0.0f;
-    uint32_t preset = s.curvePreset;
+// Presets 0..4 are built in; 5..8 select custom slots 0..3, whose points are
+// stored in tenths of a percent (FireBird A* 0.0..100.0 resolution).
+static float __not_in_flash_func(applyCurve)(float mag, const HMLStickOptions& s) {
+    const bool custom = s.curvePreset >= 5;
     uint32_t count;
-    float xs[HML_CURVE_MAX_POINTS + 1], ys[HML_CURVE_MAX_POINTS + 1];
-
-    if (preset >= 5) { // custom
-        count = std::min<uint32_t>(s.curveX_count, (uint32_t)HML_CURVE_MAX_POINTS);
-        if (s.curvePointCount > 0 && s.curvePointCount < count) count = s.curvePointCount;
+    uint32_t base = 0;
+    if (custom) {
+        uint32_t slot = std::min<uint32_t>(s.curvePreset - 5, 3);
+        base = slot * HML_CURVE_MAX_POINTS;
+        count = (slot < s.curvesCount_count) ? s.curvesCount[slot] : 0;
+        if (count > HML_CURVE_MAX_POINTS) count = HML_CURVE_MAX_POINTS;
+        if (base + count > s.curvesX_count) count = s.curvesX_count > base ? s.curvesX_count - base : 0;
+        if (base + count > s.curvesY_count) count = s.curvesY_count > base ? s.curvesY_count - base : 0;
         if (count == 0) return mag; // no custom points -> linear
-        for (uint32_t i = 0; i < count; i++) {
-            xs[i] = s.curveX[i] / 100.0f;
-            ys[i] = s.curveY[i] / 100.0f;
-        }
     } else {
         count = 3;
-        for (uint32_t i = 0; i < 3; i++) {
-            xs[i] = CURVE_PRESETS[preset][i][0] / 100.0f;
-            ys[i] = CURVE_PRESETS[preset][i][1] / 100.0f;
-        }
     }
+    const float (*preset)[2] = custom ? nullptr : CURVE_PRESETS[s.curvePreset];
 
+    float px = 0.0f, py = 0.0f;
     for (uint32_t i = 0; i < count; i++) {
-        float nx = xs[i], ny = ys[i];
+        float nx = custom ? (float)s.curvesX[base + i] * 0.001f : preset[i][0];
+        float ny = custom ? (float)s.curvesY[base + i] * 0.001f : preset[i][1];
         if (mag <= nx) {
             float denom = nx - px;
             if (denom <= 0.0001f) return ny;
@@ -180,8 +191,9 @@ float HMLAnalogAddon::applyCurve(float mag, const void* stickOptsV) {
 // RC filter strength lookup for advanced (velocity curve) mode.
 // FireBird convention: point 0 is 静止 (velocity 0), last point is 最大速度
 // (velocity 128); the UI keeps the X values consistent with that.
-static float rcStrengthForVelocity(const HMLStickOptions& s, float vel128) {
+static float __not_in_flash_func(rcStrengthForVelocity)(const HMLStickOptions& s, float vel128) {
     uint32_t count = (s.rcCurveX_count < HML_RC_CURVE_MAX_POINTS) ? s.rcCurveX_count : HML_RC_CURVE_MAX_POINTS;
+    if (s.rcCurveY_count < count) count = s.rcCurveY_count;
     if (s.rcCurvePointCount > 0 && s.rcCurvePointCount < count) count = s.rcCurvePointCount;
     if (count == 0) return (float)s.rcFilterStrength;
     float px = 0.0f, py = (float)s.rcCurveY[0];
@@ -199,13 +211,15 @@ static float rcStrengthForVelocity(const HMLStickOptions& s, float vel128) {
 }
 
 static inline float scalePct(uint32_t v) {
-    return (v == 0 ? 100.0f : (float)v) / 100.0f;
+    return v == 0 ? 1.0f : (float)v * 0.01f;
 }
 
 // FireBird per-axis deadzone: inner% .. outer% of travel maps to 0..1
-static float axisDeadzone(float v, uint32_t innerPct, uint32_t outerPct) {
-    float inner = (float)innerPct / 100.0f;
-    float outer = (outerPct == 0 ? 100.0f : (float)outerPct) / 100.0f;
+static float __not_in_flash_func(axisDeadzone)(float v, uint32_t innerPct, uint32_t outerPct) {
+    // Default settings (no inner, full outer) reduce to a clamp
+    if (innerPct == 0 && (outerPct == 0 || outerPct == 100)) return std::clamp(v, -1.0f, 1.0f);
+    float inner = (float)innerPct * 0.01f;
+    float outer = (outerPct == 0 ? 1.0f : (float)outerPct * 0.01f);
     if (outer <= inner + 0.001f) outer = inner + 0.001f;
     float av = fabsf(v);
     if (av <= inner) return 0.0f;
@@ -215,33 +229,44 @@ static float axisDeadzone(float v, uint32_t innerPct, uint32_t outerPct) {
 }
 
 // FireBird アンチデッドゾーン: minimum output once outside the inner deadzone
-static float antiDeadzone(float v, uint32_t antiPct) {
+static float __not_in_flash_func(antiDeadzone)(float v, uint32_t antiPct) {
     if (antiPct == 0 || fabsf(v) < 0.0001f) return v;
-    float anti = (float)antiPct / 100.0f;
+    float anti = (float)antiPct * 0.01f;
     float av = anti + fabsf(v) * (1.0f - anti);
     if (av > 1.0f) av = 1.0f;
     return v >= 0 ? av : -av;
 }
 
+// Rate-independent RC low-pass coefficient.
+// The FireBird filters are defined per 1kHz sample: alpha1 = k / (k + R).
+// For a loop running at any other rate, the per-sample coefficient that gives
+// the same continuous-time response is alpha = 1 - (1 - alpha1)^(dt/1ms).
+// (The old q = k/dt form only matched at exactly 1kHz; at the real ~2-4kHz
+// loop rate it made every filter several times weaker than intended, and the
+// feel changed whenever the loop got faster or slower.)
+static float __not_in_flash_func(rcAlpha)(HMLRcCache& c, float k, float strength, float dtMs) {
+    if (!c.valid || c.strength != strength) {
+        float alpha1 = k / (k + strength);
+        c.logKeep = logf(1.0f - alpha1);
+        c.strength = strength;
+        c.valid = true;
+    }
+    return 1.0f - expf(c.logKeep * dtMs);
+}
+
 // Snapback filter approximation: RC low-pass (same formula as the positive RC
 // filter, R = strength*5) applied only while the axis is returning toward /
 // crossing center, so press response is untouched
-static float snapbackAxis(float v, float& filt, float strength, float dtMs) {
-    if (strength < 0.5f) { filt = v; return v; }
-    bool returning = (v * filt < 0.0f) || (fabsf(v) < fabsf(filt));
-    if (returning) {
-        float q = 100.0f / dtMs;
-        float r = strength * 5.0f;
-        filt += (v - filt) * q / (q + r);
-    } else {
-        filt = v;
-    }
+static float __not_in_flash_func(snapbackAxis)(float v, float& filt, bool returningGate, float alpha) {
+    bool returning = returningGate && ((v * filt < 0.0f) || (fabsf(v) < fabsf(filt)));
+    if (returning) filt += (v - filt) * alpha;
+    else filt = v;
     return filt;
 }
 
 // FireBird 角度補正 map: enabled entries (in -> out, snap deadzone) remap the
 // angle piecewise-linearly around the circle. Angles in degrees, 0=up, cw.
-static float applyAngleMap(const HMLStickOptions& s, float ang) {
+static float __not_in_flash_func(applyAngleMap)(const HMLStickOptions& s, float ang) {
     uint32_t total = s.angleMapCount;
     if (total > s.angleMapIn100_count) total = s.angleMapIn100_count;
     if (total > s.angleMapOut100_count) total = s.angleMapOut100_count;
@@ -251,9 +276,9 @@ static float applyAngleMap(const HMLStickOptions& s, float ang) {
     uint32_t n = 0;
     for (uint32_t i = 0; i < total; i++) {
         if (!(s.angleMapEnable & (1u << i))) continue;
-        in[n] = (float)s.angleMapIn100[i] / 100.0f;
-        out[n] = (float)s.angleMapOut100[i] / 100.0f;
-        dz[n] = (i < s.angleMapDz100_count) ? (float)s.angleMapDz100[i] / 100.0f : 0.0f;
+        in[n] = (float)s.angleMapIn100[i] * 0.01f;
+        out[n] = (float)s.angleMapOut100[i] * 0.01f;
+        dz[n] = (i < s.angleMapDz100_count) ? (float)s.angleMapDz100[i] * 0.01f : 0.0f;
         n++;
     }
     if (n == 0) return ang;
@@ -285,26 +310,23 @@ static float applyAngleMap(const HMLStickOptions& s, float ang) {
     return res;
 }
 
-// Firebird RC filter, bit-faithful to stock FireBird v3.08 (disassembled):
-// R > 0:  filt += (raw - filt) * q / (q + R)   with q = 100 at a 1kHz loop
-//         (alpha = 100/(100+R); R=+500 is only ~5ms of lag -- jitter dies in
-//         the console's 8-bit output quantization, response stays crisp)
-// R < 0:  B = -R; base low-pass with w = 200 at 1kHz, then a velocity lead
-//         term (B+25)/25 per sample fed back into the state
-//
-// lead is the input delta the velocity term acts on. Stock FireBird uses the
-// raw per-frame delta because every frame carries a fresh sample; where the
-// source is slower than the loop the caller passes a held, rate-normalized
-// delta instead, so the boost is continuous rather than a one-frame spike.
-static float rcFilterAxis(float raw, float lead, float& filt, float strength, float dtMs) {
+// Firebird RC filter (formulas from stock FireBird v3.08, defined per 1kHz
+// sample; see rcAlpha() for the rate conversion):
+// R > 0:  filt += (raw - filt) * alpha,  alpha@1kHz = 100/(100+R)
+//         (R=+500 is only ~5ms of lag -- jitter dies in the console's 8-bit
+//         output quantization, response stays crisp)
+// R < 0:  B = -R; base low-pass with alpha@1kHz = 200/(200+B), then a
+//         velocity lead term K = (B+25)/25 x (raw delta per 1kHz sample)
+//         fed back into the state. leadDelta is the delta already scaled to
+//         this frame and leadGain the rate-corrected K (see processStick), so
+//         a moving stick gets the same lead at any loop rate while per-sample
+//         ADC noise is not amplified more often.
+static float __not_in_flash_func(rcFilterAxis)(float raw, float leadDelta, float& filt, float strength, float alpha, float leadGain) {
     if (strength > 0.5f) {
-        float q = 100.0f / dtMs;
-        filt += (raw - filt) * q / (q + strength);
+        filt += (raw - filt) * alpha;
     } else if (strength < -0.5f) {
-        float b = -strength;
-        float w = 200.0f / dtMs;
-        float smoothed = (raw * w + filt * b) / (w + b);
-        filt = smoothed + lead * (b + 25.0f) / 25.0f;
+        float smoothed = filt + (raw - filt) * alpha;
+        filt = smoothed + leadDelta * leadGain;
         if (filt > 1.25f) filt = 1.25f;
         if (filt < -1.25f) filt = -1.25f;
     } else {
@@ -313,54 +335,118 @@ static float rcFilterAxis(float raw, float lead, float& filt, float strength, fl
     return filt;
 }
 
-void HMLAnalogAddon::processStick(const void* stickOptsV, HMLStickState& st, float rawX, float rawY, float& outX, float& outY,
-                                  float sampleDtMs, bool newSample, float leadScale) {
+void __not_in_flash_func(HMLAnalogAddon::processStick)(const void* stickOptsV, HMLStickState& st, float rawX, float rawY, float& outX, float& outY,
+                                                       bool sampleClocked, bool newSample) {
     const HMLStickOptions& s = *(const HMLStickOptions*)stickOptsV;
+    const float dtMs = frameDtMs;
 
     if (s.invertX) rawX = -rawX;
     if (s.invertY) rawY = -rawY;
 
-    uint32_t nowUs = to_us_since_boot(get_absolute_time());
-    float dtMs = (nowUs - lastMicros) / 1000.0f;
-    if (dtMs < 0.1f) dtMs = 0.1f;
-    if (dtMs > 10.0f) dtMs = 10.0f;
-    // <=0 means "the source keeps up with the loop" (ADS8332): sample interval
-    // and loop interval are the same thing, and leadScale 1.0 then reproduces
-    // stock FireBird's per-frame delta exactly.
-    if (sampleDtMs <= 0.0f) sampleDtMs = dtMs;
-
-    // Refresh the derivative terms only when the source produced a new value,
-    // and hold them until the next one. Recomputing every loop against a
-    // repeated sample is what made the velocity curve read 0 on three frames
-    // out of four and then overshoot on the fourth.
-    if (newSample) {
-        st.dRawX = rawX - st.prevRawX;
-        st.dRawY = rawY - st.prevRawY;
-        st.dRawDtMs = sampleDtMs;
-        st.leadX = st.dRawX * leadScale;
-        st.leadY = st.dRawY * leadScale;
-        st.prevRawX = rawX;
-        st.prevRawY = rawY;
+    // 1ms-window derivative reference: the newest stored raw sample that is
+    // at least HML_DERIV_WINDOW_US old (or the oldest one while the history
+    // is still shorter than that). At a 1kHz loop this is exactly the
+    // previous sample, i.e. the FireBird per-sample definition.
+    //
+    // A sample-clocked source (USB host controller) only changes on its own
+    // report clock, ~4ms apart, and holds the value in between. Searching the
+    // history every frame would find the held value itself after 1ms and read
+    // zero velocity for the rest of the interval, so there the reference is
+    // picked once per new sample - which lands on the previous report - and
+    // held until the next. The velocity is then delta/interval on every frame,
+    // and the lead delta is spread over the interval (k = dt/winMs per frame),
+    // adding up to the same total lead the pad gets for the same movement.
+    //
+    // Some pads (XInput) stop reporting while the stick is still, so the held
+    // terms expire: the lead after one interval - by then it has added up to
+    // the full delta - and the velocity after two, past which the stick is
+    // taken as stopped.
+    float refX = rawX, refY = rawY, winMs = 0.0f;
+    bool leadSpent = false;
+    if (sampleClocked && !newSample) {
+        const uint8_t newest = (uint8_t)((st.rawHead + HML_RAW_HIST - 1) % HML_RAW_HIST);
+        const float sinceMs = (st.rawCount > 0) ? (float)(frameNowUs - st.rawHistT[newest]) * 0.001f : 1e9f;
+        if (st.heldWinMs > 0.0f && sinceMs < 2.0f * st.heldWinMs) {
+            refX = st.heldRefX;
+            refY = st.heldRefY;
+            winMs = st.heldWinMs;
+            leadSpent = sinceMs >= st.heldWinMs;
+        }
+    } else if (st.rawCount > 0) {
+        const uint32_t now = frameNowUs;
+        uint8_t pick = (uint8_t)((st.rawHead + HML_RAW_HIST - st.rawCount) % HML_RAW_HIST); // oldest
+        for (uint8_t i = 0; i < st.rawCount; i++) {
+            uint8_t idx = (uint8_t)((st.rawHead + HML_RAW_HIST - 1 - i) % HML_RAW_HIST); // newest first
+            if ((uint32_t)(now - st.rawHistT[idx]) >= HML_DERIV_WINDOW_US) { pick = idx; break; }
+        }
+        refX = st.rawHistX[pick];
+        refY = st.rawHistY[pick];
+        winMs = (float)(now - st.rawHistT[pick]) * 0.001f;
     }
+    if (sampleClocked && newSample) {
+        // A pad that just arrived (or stalled) has nothing recent to diff
+        // against: cap the window so it reads as a slow move, not a spike
+        if (winMs > 50.0f) { refX = rawX; refY = rawY; winMs = 0.0f; }
+        st.heldRefX = refX;
+        st.heldRefY = refY;
+        st.heldWinMs = winMs;
+    }
+    const float winDx = rawX - refX, winDy = rawY - refY;
 
     // RC filter parameters
     float strength = (float)s.rcFilterStrength;
     if (s.rcAdvanced) {
-        float velMult = (s.rcVelocityMult100 > 0 ? s.rcVelocityMult100 : 100) / 100.0f;
-        float dx = st.dRawX, dy = st.dRawY;
-        float vel = sqrtf(dx*dx + dy*dy) / st.dRawDtMs;   // normalized units per ms
+        float velMult = (s.rcVelocityMult100 > 0 ? (float)s.rcVelocityMult100 : 100.0f) * 0.01f;
+        // normalized units per ms over the 1ms window
+        float vel = (winMs > 0.05f) ? sqrtf(winDx*winDx + winDy*winDy) / winMs : 0.0f;
         float vel128 = vel * 64.0f * velMult;
         if (vel128 > 128.0f) vel128 = 128.0f;
         strength = rcStrengthForVelocity(s, vel128);
     }
 
-    float fx = rcFilterAxis(rawX, st.leadX, st.filtX, strength, dtMs);
-    float fy = rcFilterAxis(rawY, st.leadY, st.filtY, strength, dtMs);
+    float fx, fy;
+    if (strength > 0.5f) {
+        float a = rcAlpha(st.rcCache, 100.0f, strength, dtMs);
+        fx = rcFilterAxis(rawX, 0.0f, st.filtX, strength, a, 0.0f);
+        fy = rcFilterAxis(rawY, 0.0f, st.filtY, strength, a, 0.0f);
+    } else if (strength < -0.5f) {
+        const float b = -strength;
+        const float a = rcAlpha(st.rcCache, 200.0f, b, dtMs);
+        // per-1kHz-sample delta, spread over this frame's share of the window
+        const float k = (winMs > 0.05f && !leadSpent) ? dtMs / winMs : 0.0f;
+        // Rate-corrected lead gain: the 1kHz filter settles a ramp of slope v
+        // at an offset v*(K-1+a1)/a1; spreading the lead over n frames of
+        // alpha a needs K' = (K-1+a1) * a/(a1*dt) + 1 - a for the same
+        // offset. dt = 1ms gives K' = K exactly.
+        const float K = (b + 25.0f) * (1.0f / 25.0f);
+        const float a1 = 200.0f / (200.0f + b);
+        const float leadGain = (K - 1.0f + a1) * a / (a1 * dtMs) + 1.0f - a;
+        fx = rcFilterAxis(rawX, winDx * k, st.filtX, strength, a, leadGain);
+        fy = rcFilterAxis(rawY, winDy * k, st.filtY, strength, a, leadGain);
+    } else {
+        fx = st.filtX = rawX;
+        fy = st.filtY = rawY;
+    }
+    st.prevRawX = rawX;
+    st.prevRawY = rawY;
+    if (newSample) {
+        st.rawHistX[st.rawHead] = rawX;
+        st.rawHistY[st.rawHead] = rawY;
+        st.rawHistT[st.rawHead] = frameNowUs;
+        st.rawHead = (uint8_t)((st.rawHead + 1) % HML_RAW_HIST);
+        if (st.rawCount < HML_RAW_HIST) st.rawCount++;
+    }
 
     // Snapback filter: damp only the return-to-center phase (approximation of
     // FireBird's snapback filter; strength 0 = off)
-    fx = snapbackAxis(fx, st.snapX, (float)s.rcSnapback, dtMs);
-    fy = snapbackAxis(fy, st.snapY, (float)s.rcSnapback, dtMs);
+    if (s.rcSnapback > 0) {
+        float a = rcAlpha(st.snapCache, 100.0f, (float)s.rcSnapback * 5.0f, dtMs);
+        fx = snapbackAxis(fx, st.snapX, true, a);
+        fy = snapbackAxis(fy, st.snapY, true, a);
+    } else {
+        st.snapX = fx;
+        st.snapY = fy;
+    }
 
     // FireBird 入力スケール: per-direction gain (100 = calibrated range)
     fx *= (fx >= 0 ? scalePct(s.scaleRight) : scalePct(s.scaleLeft));
@@ -371,24 +457,29 @@ void HMLAnalogAddon::processStick(const void* stickOptsV, HMLStickState& st, flo
     fx = axisDeadzone(fx, s.innerX, s.outerX);
     fy = axisDeadzone(fy, s.innerY, s.outerY);
 
-    float mag = sqrtf(fx*fx + fy*fy);
-    if (mag < 0.0001f) {
+    st.dbgX = fx;
+    st.dbgY = fy;
+
+    float mag2 = fx*fx + fy*fy;
+    if (mag2 < 1e-8f) {
         emitStick(stickOptsV, st, 0.0f, 0.0f, outX, outY);
         return;
     }
-    float outMag = applyCurve(std::min(mag, 1.0f), stickOptsV);
+    float mag = sqrtf(mag2);
+    float outMag = applyCurve(std::min(mag, 1.0f), s);
 
     // FireBird 角度補正: angle map -> global offset -> angle snap.
     // Angle convention matches the FireBird UI: 0=up, clockwise, degrees.
-    float ca = fx / mag, sa = fy / mag;
+    float invMag = 1.0f / mag;
+    float ca = fx * invMag, sa = fy * invMag;
     if (s.angleOffset100 != 0 || s.angleSnap != 0 ||
         (s.angleMapCount > 0 && s.angleMapEnable != 0)) {
         float ang = atan2f(ca, sa) * 57.29578f; // 0=up, cw
         if (ang < 0) ang += 360.0f;
         ang = applyAngleMap(s, ang);
-        ang += (float)s.angleOffset100 / 100.0f;
-        if (s.angleSnap == 1) ang = roundf(ang / 45.0f) * 45.0f;
-        else if (s.angleSnap == 2) ang = roundf(ang / 90.0f) * 90.0f;
+        ang += (float)s.angleOffset100 * 0.01f;
+        if (s.angleSnap == 1) ang = roundf(ang * (1.0f / 45.0f)) * 45.0f;
+        else if (s.angleSnap == 2) ang = roundf(ang * (1.0f / 90.0f)) * 90.0f;
         float rad = ang * 0.0174533f;
         ca = sinf(rad);
         sa = cosf(rad);
@@ -401,9 +492,9 @@ void HMLAnalogAddon::processStick(const void* stickOptsV, HMLStickState& st, flo
     if (s.diagScaleX > 0 || s.diagScaleY > 0) {
         float absCa = std::max(fabsf(ca), 1e-6f);
         float absSa = std::max(fabsf(sa), 1e-6f);
-        float maxSquare = std::min(1.0f / absCa, 1.0f / absSa);
-        float ex = 1.0f + 0.4142f * (float)s.diagScaleX / 100.0f;
-        float ey = 1.0f + 0.4142f * (float)s.diagScaleY / 100.0f;
+        float maxSquare = 1.0f / std::max(absCa, absSa);
+        float ex = 1.0f + 0.004142f * (float)s.diagScaleX;
+        float ey = 1.0f + 0.004142f * (float)s.diagScaleY;
         float denom2 = (ca * ca) / (ex * ex) + (sa * sa) / (ey * ey);
         float maxEllipse = 1.0f / sqrtf(std::max(denom2, 1e-9f));
         outMag *= std::min(maxSquare, maxEllipse);
@@ -420,45 +511,47 @@ void HMLAnalogAddon::processStick(const void* stickOptsV, HMLStickState& st, flo
 }
 
 // FireBird 出力補正 (resolution quantize + extra delay) and final output
-void HMLAnalogAddon::emitStick(const void* stickOptsV, HMLStickState& st, float x, float y, float& outX, float& outY) {
+void __not_in_flash_func(HMLAnalogAddon::emitStick)(const void* stickOptsV, HMLStickState& st, float x, float y, float& outX, float& outY) {
     const HMLStickOptions& s = *(const HMLStickOptions*)stickOptsV;
     // スティック分解能: quantize to N steps across the full -1..1 range
     if (s.resolution >= 2) {
         float steps = (float)(s.resolution - 1);
-        x = roundf((x + 1.0f) * 0.5f * steps) / steps * 2.0f - 1.0f;
-        y = roundf((y + 1.0f) * 0.5f * steps) / steps * 2.0f - 1.0f;
+        float invSteps = 1.0f / steps;
+        x = roundf((x + 1.0f) * 0.5f * steps) * invSteps * 2.0f - 1.0f;
+        y = roundf((y + 1.0f) * 0.5f * steps) * invSteps * 2.0f - 1.0f;
     }
-    // 追加入力遅延: ring buffer, replay the sample from delayMs ago
+    // 追加入力遅延: time-decimated ring, replay the sample from delayMs ago
     if (s.delayMs > 0) {
-        uint32_t now = to_us_since_boot(get_absolute_time());
-        st.dlyX[st.dlyHead] = x;
-        st.dlyY[st.dlyHead] = y;
-        st.dlyT[st.dlyHead] = now;
-        st.dlyHead = (st.dlyHead + 1) % HML_DELAY_SLOTS;
-        if (st.dlyCount < HML_DELAY_SLOTS) st.dlyCount++;
+        const uint32_t now = frameNowUs;
+        if (st.dlyCount == 0 || (uint32_t)(now - st.dlyLastStoreUs) >= HML_DELAY_STORE_US) {
+            st.dlyX[st.dlyHead] = x;
+            st.dlyY[st.dlyHead] = y;
+            st.dlyT[st.dlyHead] = now;
+            st.dlyHead = (uint8_t)((st.dlyHead + 1) % HML_DELAY_SLOTS);
+            if (st.dlyCount < HML_DELAY_SLOTS) st.dlyCount++;
+            st.dlyLastStoreUs = now;
+        }
         uint32_t target = now - s.delayMs * 1000;
         // oldest -> newest, keep the newest sample that is old enough
         float dx = x, dy = y;
         bool found = false;
         for (uint8_t i = 0; i < st.dlyCount; i++) {
-            uint8_t idx = (st.dlyHead + HML_DELAY_SLOTS - st.dlyCount + i) % HML_DELAY_SLOTS;
+            uint8_t idx = (uint8_t)((st.dlyHead + HML_DELAY_SLOTS - st.dlyCount + i) % HML_DELAY_SLOTS);
             if ((int32_t)(st.dlyT[idx] - target) > 0) break;
             dx = st.dlyX[idx];
             dy = st.dlyY[idx];
             found = true;
         }
-        // Nothing old enough yet. Fall back to the oldest sample held rather
-        // than zero: the ring is 40 slots, so at loop rate it only spans about
-        // 40ms, and any larger delay used to pin the stick to centre for as
-        // long as the setting stayed - which reads as the pad going dead until
-        // a reboot reloads the saved value.
-        if (!found && st.dlyCount > 0) {
-            uint8_t idx = (st.dlyHead + HML_DELAY_SLOTS - st.dlyCount) % HML_DELAY_SLOTS;
-            dx = st.dlyX[idx];
-            dy = st.dlyY[idx];
-            found = true;
-        }
         if (found) { x = dx; y = dy; }
+        else if (st.dlyCount > 0) {
+            // Not old enough yet (just enabled / just booted): hold the oldest
+            // sample instead of snapping the stick to center
+            uint8_t oldest = (uint8_t)((st.dlyHead + HML_DELAY_SLOTS - st.dlyCount) % HML_DELAY_SLOTS);
+            x = st.dlyX[oldest];
+            y = st.dlyY[oldest];
+        }
+    } else {
+        st.dlyCount = 0;
     }
     outX = x;
     outY = y;
@@ -493,31 +586,51 @@ bool HMLAnalogAddon::noiseSample(uint16_t* mn, uint16_t* mx, int iterations) {
     if (instance == nullptr || instance->ads == nullptr) return false;
     uint16_t ch[ADS8332_CHANNEL_COUNT];
     for (int i = 0; i < ADS8332_CHANNEL_COUNT; i++) { mn[i] = 0xFFFF; mx[i] = 0; }
+    // Reference per channel: wait for a full median window, then take the
+    // median of a few published values. Readings further than
+    // ADS8332_GLITCH_COUNTS from it are corrupted frames (seen in web-config,
+    // where the network stack interrupts the SPI bursts), not stick noise -
+    // counting them would store a huge gate band and freeze the stick.
+    for (int it = 0; it < 64 && !instance->ads->scanCompleted; it++) instance->ads->readAll(ch);
+    if (!instance->ads->scanCompleted) return false;
+    uint16_t ref[ADS8332_CHANNEL_COUNT];
+    {
+        uint16_t s[5][ADS8332_CHANNEL_COUNT];
+        for (int k = 0; k < 5; k++) { instance->ads->readAll(ch); memcpy(s[k], ch, sizeof(ch)); }
+        for (int i = 0; i < ADS8332_CHANNEL_COUNT; i++) {
+            uint16_t v[5];
+            for (int k = 0; k < 5; k++) v[k] = s[k][i];
+            std::sort(v, v + 5);
+            ref[i] = v[2];
+        }
+    }
     for (int it = 0; it < iterations; it++) {
         instance->ads->readAll(ch);
         for (int i = 0; i < ADS8332_CHANNEL_COUNT; i++) {
+            int32_t d = (int32_t)ch[i] - (int32_t)ref[i];
+            if (d > ADS8332_GLITCH_COUNTS || d < -ADS8332_GLITCH_COUNTS) continue;
             if (ch[i] < mn[i]) mn[i] = ch[i];
             if (ch[i] > mx[i]) mx[i] = ch[i];
         }
     }
+    for (int i = 0; i < ADS8332_CHANNEL_COUNT; i++)
+        if (mn[i] > mx[i]) { mn[i] = mx[i] = ref[i]; } // every reading rejected
     return true;
 }
 
-void HMLAnalogAddon::preprocess() {
+// Runs right after the USB report was queued (see header): fetch the next
+// frame's samples.
+void __not_in_flash_func(HMLAnalogAddon::postprocess)(bool sent) {
+    (void)sent;
+    acquire();
+    lightbarUpdate();
+}
+
+void __not_in_flash_func(HMLAnalogAddon::acquire)() {
     const HMLAnalogOptions& opts = Storage::getInstance().getAddonOptions().hmlAnalogOptions;
-    if (ads == nullptr) return;
+    if (ads == nullptr || !ads->linkOk) return;
 
-    // Self-heal: after a warm reboot the ADC may still be desynced when the
-    // first probe runs; keep retrying the link until it comes up.
-    if (!ads->linkOk) {
-        uint32_t now = to_ms_since_boot(get_absolute_time());
-        if ((int32_t)(now - adsRetryMs) >= 0) {
-            adsRetryMs = now + 500;
-            ads->init();
-        }
-        if (!ads->linkOk) return; // sticks stay centered until the link is up
-    }
-
+    uint32_t t0 = time_us_32();
     ads->readAll(rawChannels);
     if (adcInitialized) {
         if (opts.ltAdcPin >= 26 && opts.ltAdcPin <= 29) {
@@ -529,9 +642,32 @@ void HMLAnalogAddon::preprocess() {
             rawAdc[1] = adc_read();
         }
     }
-    // Only report valid once a complete scan has run: otherwise the zeroed
-    // buffer reads as full deflection (stick pinned to a corner) after boot
+    // Only report valid once every channel has a full median window:
+    // otherwise the zeroed buffer reads as full deflection after boot
     rawValid = ads->scanCompleted;
+    acquireEndUs = time_us_32();
+    USBReportScheduler::getInstance().setDataTimestamp(acquireEndUs);
+    uint32_t took = acquireEndUs - t0;
+    timing.acquireUs = (uint16_t)(took > 0xFFFF ? 0xFFFF : took);
+}
+
+void __not_in_flash_func(HMLAnalogAddon::preprocess)() {
+    const HMLAnalogOptions& opts = Storage::getInstance().getAddonOptions().hmlAnalogOptions;
+    if (ads == nullptr) return;
+
+    // Self-heal: after a warm reboot the ADC may still be desynced when the
+    // first probe runs; keep retrying the link until it comes up.
+    if (!ads->linkOk) {
+        rawValid = false;
+        uint32_t now = to_ms_since_boot(get_absolute_time());
+        if ((int32_t)(now - adsRetryMs) >= 0) {
+            adsRetryMs = now + 500;
+            ads->init();
+        }
+        if (!ads->linkOk) return; // sticks stay centered until the link is up
+        acquire(); // first samples right away instead of a loop later
+    }
+    if (!rawValid) return;
 
     Gamepad *gamepad = Storage::getInstance().GetGamepad();
 
@@ -572,7 +708,32 @@ void HMLAnalogAddon::preprocess() {
 // FireBird 動作の安定化: 静止中 (ノイズ幅以内の変動) は直前の値をホールドし、
 // ノイズ幅を超えて動いたら生値へ完全追従する。追従型 (raw±band を返す) にする
 // と中央・最大値が常に band ぶんズレるので不可。
-static uint16_t gateAxis(uint16_t raw, uint16_t& held, uint32_t band) {
+// Stick oversampling: moving average over the last 2^n raw readings per axis
+// (each reading is already a 3-sample median from the ADC layer). Adds
+// (2^n - 1)/2 readings of lag (~0.17ms each at the current loop rate).
+static void __not_in_flash_func(oversample)(HMLStickState& st, uint32_t setting, uint16_t& x, uint16_t& y) {
+    uint8_t shift = (uint8_t)(setting > 4 ? 4 : setting);
+    if (shift == 0) { st.osShift = 0; st.osFill = 0; return; }
+    if (shift != st.osShift) { // window changed: restart
+        st.osShift = shift; st.osFill = 0; st.osHead = 0; st.osSumX = 0; st.osSumY = 0;
+    }
+    const uint8_t n = (uint8_t)(1u << shift);
+    if (st.osFill == n) {
+        st.osSumX -= st.osX[st.osHead];
+        st.osSumY -= st.osY[st.osHead];
+    } else {
+        st.osFill++;
+    }
+    st.osX[st.osHead] = x;
+    st.osY[st.osHead] = y;
+    st.osSumX += x;
+    st.osSumY += y;
+    st.osHead = (uint8_t)((st.osHead + 1) & (n - 1));
+    x = (uint16_t)((st.osSumX + st.osFill / 2) / st.osFill);
+    y = (uint16_t)((st.osSumY + st.osFill / 2) / st.osFill);
+}
+
+static uint16_t __not_in_flash_func(gateAxis)(uint16_t raw, uint16_t& held, uint32_t band) {
     if (band == 0) { held = raw; return raw; }
     // 静止時ジッターの抑制が目的なのでバンドはフルスケール5%まで: 計測異常で
     // 巨大な値が保存されても軸が凍らないようにする
@@ -582,11 +743,53 @@ static uint16_t gateAxis(uint16_t raw, uint16_t& held, uint32_t band) {
     return held;
 }
 
-void HMLAnalogAddon::process() {
+void __not_in_flash_func(HMLAnalogAddon::updateTiming)(uint32_t nowUs) {
+    uint32_t loop = nowUs - lastProcessUs;
+    if (loop > 0xFFFF) loop = 0xFFFF;
+    // EMA with 1/16 weight, kept in 1/16 us
+    loopAvgQ4 = loopAvgQ4 - (loopAvgQ4 >> 4) + loop;
+    timing.loopAvgUs = (uint16_t)(loopAvgQ4 >> 4);
+    if (loop > loopMaxWindowUs) loopMaxWindowUs = (uint16_t)loop;
+    if ((uint32_t)(nowUs - timingWindowUs) >= 1000000u) {
+        timing.loopMaxUs = loopMaxWindowUs;
+        loopMaxWindowUs = 0;
+        timingWindowUs = nowUs;
+        USBReportSchedulerDiag d = USBReportScheduler::getInstance().takeDiag();
+        auto clamp16 = [](uint32_t v) -> uint16_t { return (uint16_t)(v > 0xFFFF ? 0xFFFF : v); };
+        timing.usbFrames = clamp16(d.frames);
+        timing.usbReads = clamp16(d.reads);
+        timing.usbPhaseAvgUs = clamp16(d.reads ? d.phaseSumUs / d.reads : 0);
+        timing.usbPhaseMinUs = clamp16(d.reads ? d.phaseMinUs : 0);
+        timing.usbPhaseMaxUs = clamp16(d.phaseMaxUs);
+        timing.usbArmAgeAvgUs = clamp16(d.reads ? d.armAgeSumUs / d.reads : 0);
+        timing.usbArmAgeMaxUs = clamp16(d.armAgeMaxUs);
+        timing.usbDataAgeAvgUs = clamp16(d.dataReads ? d.dataAgeSumUs / d.dataReads : 0);
+        timing.usbDataAgeMaxUs = clamp16(d.dataAgeMaxUs);
+        timing.usbReplaced = clamp16(d.replaced);
+        timing.usbDeferred = clamp16(d.deferred);
+    }
+    uint32_t age = nowUs - acquireEndUs;
+    timing.ageUs = (uint16_t)(age > 0xFFFF ? 0xFFFF : age);
+}
+
+static inline uint16_t toAxis16(float v) {
+    return (uint16_t)std::clamp((v + 1.0f) * 32767.5f, 0.0f, 65535.0f);
+}
+
+void __not_in_flash_func(HMLAnalogAddon::process)() {
+    // One clock sample per frame: dt for every filter, delay timestamps
+    const uint32_t nowUs = time_us_32();
+    float dtMs = (float)(nowUs - lastProcessUs) * 0.001f;
+    if (dtMs < 0.1f) dtMs = 0.1f;
+    if (dtMs > 10.0f) dtMs = 10.0f;
+    frameDtMs = dtMs;
+    frameNowUs = nowUs;
+    updateTiming(nowUs);
+    lastProcessUs = nowUs;
+
     const HMLAnalogOptions& opts = Storage::getInstance().getAddonOptions().hmlAnalogOptions;
     if (!adcSource) {
         processGamepadState();
-        lastMicros = to_us_since_boot(get_absolute_time());
         return;
     }
     if (!rawValid) return;
@@ -597,6 +800,7 @@ void HMLAnalogAddon::process() {
     if (opts.chLX >= 0 && opts.chLY >= 0) {
         const HMLStickOptions& s = opts.leftStick;
         uint16_t rx16 = rawChannels[opts.chLX], ry16 = rawChannels[opts.chLY];
+        oversample(leftState, s.oversampling, rx16, ry16);
         if (s.noiseSuppress) {
             if (!leftState.heldInit) { leftState.heldX = rx16; leftState.heldY = ry16; leftState.heldInit = true; }
             rx16 = gateAxis(rx16, leftState.heldX, s.noiseX);
@@ -606,13 +810,15 @@ void HMLAnalogAddon::process() {
         // the source: with "X軸反転" OFF, right = +X (invert flag then optional)
         float rawX = -calibrate(rx16, s.calMinX, s.calCenterX, s.calMaxX);
         float rawY = calibrate(ry16, s.calMinY, s.calCenterY, s.calMaxY);
-        processStick(&s, leftState, rawX, rawY, lx, ly, 0.0f, true, 1.0f);
-        gamepad->state.lx = (uint16_t)std::clamp((lx + 1.0f) * 32767.5f, 0.0f, 65535.0f);
-        gamepad->state.ly = (uint16_t)std::clamp((ly + 1.0f) * 32767.5f, 0.0f, 65535.0f);
+        processStick(&s, leftState, rawX, rawY, lx, ly);
+        preCurveX[0] = leftState.dbgX; preCurveY[0] = leftState.dbgY;
+        gamepad->state.lx = toAxis16(lx);
+        gamepad->state.ly = toAxis16(ly);
     }
     if (opts.chRX >= 0 && opts.chRY >= 0) {
         const HMLStickOptions& s = opts.rightStick;
         uint16_t rx16 = rawChannels[opts.chRX], ry16 = rawChannels[opts.chRY];
+        oversample(rightState, s.oversampling, rx16, ry16);
         if (s.noiseSuppress) {
             if (!rightState.heldInit) { rightState.heldX = rx16; rightState.heldY = ry16; rightState.heldInit = true; }
             rx16 = gateAxis(rx16, rightState.heldX, s.noiseX);
@@ -620,9 +826,10 @@ void HMLAnalogAddon::process() {
         }
         float rawX = -calibrate(rx16, s.calMinX, s.calCenterX, s.calMaxX);
         float rawY = calibrate(ry16, s.calMinY, s.calCenterY, s.calMaxY);
-        processStick(&s, rightState, rawX, rawY, rx, ry, 0.0f, true, 1.0f);
-        gamepad->state.rx = (uint16_t)std::clamp((rx + 1.0f) * 32767.5f, 0.0f, 65535.0f);
-        gamepad->state.ry = (uint16_t)std::clamp((ry + 1.0f) * 32767.5f, 0.0f, 65535.0f);
+        processStick(&s, rightState, rawX, rawY, rx, ry);
+        preCurveX[1] = rightState.dbgX; preCurveY[1] = rightState.dbgY;
+        gamepad->state.rx = toAxis16(rx);
+        gamepad->state.ry = toAxis16(ry);
     }
 
     // Analog triggers: hall outputs idle high and pull toward 0 when pressed.
@@ -647,10 +854,6 @@ void HMLAnalogAddon::process() {
         if (rt >= (255 * HML_TRIGGER_DIGITAL_PERCENT / 100))
             gamepad->state.buttons |= GAMEPAD_MASK_R2;
     }
-
-    lightbarUpdate();
-
-    lastMicros = to_us_since_boot(get_absolute_time());
 }
 
 // ---------------------------------------------------------------------------
@@ -914,23 +1117,14 @@ void HMLAnalogAddon::processGamepadState() {
     Gamepad *gamepad = Storage::getInstance().GetGamepad();
 
     // The sticks here only change when the controller sends a report (~250 Hz
-    // on a DualSense or a DS4), while this runs at loop rate. Time the
-    // derivative terms off the report clock, not the loop clock, or the
-    // velocity curve and the velocity-lead term see a 4x burst on one frame in
-    // four and nothing on the rest. leadScale converts the per-report delta to
-    // the 1 kHz per-frame delta FireBird's constants were derived against.
-    uint32_t nowUs = to_us_since_boot(get_absolute_time());
-    uint32_t tick = GamepadUSBHostListener::sampleTick;
-    bool newSample = (tick != lastSampleTick);
-    float sampleDtMs = (nowUs - lastSampleMicros) / 1000.0f;
-    // A stationary controller still reports, so a long gap means the pad just
-    // arrived (or stalled); clamping keeps that from reading as zero velocity
-    // forever on one side and a divide-by-nothing spike on the other.
-    if (sampleDtMs < 0.1f) sampleDtMs = 0.1f;
-    if (sampleDtMs > 50.0f) sampleDtMs = 50.0f;
+    // on a DualSense or a DS4), while this runs at loop rate. processStick is
+    // told which frames carry a new report so its derivative terms run on the
+    // report clock (see there); everything else is the pad's own pipeline.
+    const uint32_t tick = GamepadUSBHostListener::sampleTick;
+    const bool newSample = (tick != lastSampleTick);
     if (newSample) {
         lastSampleTick = tick;
-        lastSampleMicros = nowUs;
+        USBReportScheduler::getInstance().setDataTimestamp(frameNowUs);
     }
 
     auto runStick = [&](const HMLStickOptions& s, HMLStickState& st,
@@ -949,9 +1143,10 @@ void HMLAnalogAddon::processGamepadState() {
             rawY = calibrate(ry16, s.calMinY, s.calCenterY, s.calMaxY);
         }
         float outX = 0.0f, outY = 0.0f;
-        processStick(&s, st, rawX, rawY, outX, outY, sampleDtMs, newSample, 1.0f / sampleDtMs);
-        axX = (uint16_t)std::clamp((outX + 1.0f) * 32767.5f, 0.0f, 65535.0f);
-        axY = (uint16_t)std::clamp((outY + 1.0f) * 32767.5f, 0.0f, 65535.0f);
+        processStick(&s, st, rawX, rawY, outX, outY, true, newSample);
+        preCurveX[stickIndex] = st.dbgX; preCurveY[stickIndex] = st.dbgY;
+        axX = toAxis16(outX);
+        axY = toAxis16(outY);
     };
 
     runStick(opts.leftStick,  leftState,  gamepad->state.lx, gamepad->state.ly, 0);
