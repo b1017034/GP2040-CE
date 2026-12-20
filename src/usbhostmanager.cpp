@@ -11,6 +11,13 @@
 #include "host/usbh_pvt.h"
 
 #include "drivers/shared/xinput_host.h"
+#include "host/hcd.h"
+
+USBHostManager::Diag USBHostManager::diag;
+
+bool USBHostManager::rootConnected() const {
+    return tuh_ready && hcd_port_connect_status(BOARD_TUH_RHPORT);
+}
 
 void USBHostManager::start() {
     // This will happen after Gamepad has initialized
@@ -134,10 +141,14 @@ void tuh_mount_cb(uint8_t dev_addr) {
         vid = 0xFFFF;
         pid = 0xFFFF;
     }
+    if (USBHostManager::diag.mounts < 255) USBHostManager::diag.mounts++;
+    USBHostManager::diag.lastVid = vid;
+    USBHostManager::diag.lastPid = pid;
     EventManager::getInstance().triggerEvent(new GPUSBHostMountEvent(dev_addr, vid, pid));
 }
 
 void tuh_umount_cb(uint8_t dev_addr) {
+    if (USBHostManager::diag.umounts < 255) USBHostManager::diag.umounts++;
     uint16_t vid, pid;
     if (!tuh_vid_pid_get(dev_addr, &vid, &pid)) {
         vid = 0xFFFF;

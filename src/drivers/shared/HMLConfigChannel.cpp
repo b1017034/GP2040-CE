@@ -10,6 +10,7 @@
 #include "events/GPStorageSaveEvent.h"
 #include "events/GPRestartEvent.h"
 #include "addons/hml_analog.h"
+#include "usbhostmanager.h"
 #include "addons/gamepad_usb_host_listener.h"
 #include "peripheralmanager.h"
 #include "config.pb.h"
@@ -440,9 +441,22 @@ uint16_t handleGet(uint8_t *buffer, uint16_t reqlen) {
             put16(buffer + 21, live->state.ry);
         }
         // Sweep so far, 16 directions from up, clockwise, in 1/1000 full scale
-        static_assert(23 + HML_GATE_BINS * 2 <= 63, "HOST response overruns the report");
+        static_assert(23 + HML_GATE_BINS * 2 <= 55, "HOST sweep runs into the diagnostics tail");
         for (int i = 0; i < HML_GATE_BINS; i++)
             put16(buffer + 23 + i * 2, HMLAnalogAddon::calRadius[i]);
+        // Host-stack diagnostics in the tail (older tools ignore it):
+        // [55] bit0 stack started, bit1 PIO-USB root port sees a device
+        // [56] listeners, [57] any-device mounts, [58] unmounts,
+        // [59..62] VID/PID of the last device of any kind that enumerated
+        {
+            USBHostManager &hm = USBHostManager::getInstance();
+            buffer[55] = (hm.isReady() ? 0x01 : 0) | (hm.rootConnected() ? 0x02 : 0);
+            buffer[56] = hm.listenerCount();
+            buffer[57] = USBHostManager::diag.mounts;
+            buffer[58] = USBHostManager::diag.umounts;
+            put16(buffer + 59, USBHostManager::diag.lastVid);
+            put16(buffer + 61, USBHostManager::diag.lastPid);
+        }
         break;
     }
     case 0x02: { // PARAM: single value

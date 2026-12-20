@@ -33,6 +33,20 @@ public:
     void xinput_umount_cb(uint8_t dev_addr);
     void xinput_report_received_cb(uint8_t dev_addr, uint8_t instance, uint8_t const* report, uint16_t len);
     void xinput_report_sent_cb(uint8_t dev_addr, uint8_t instance, uint8_t const* report, uint16_t len);
+
+    // Bring-up diagnostics for the config channel HOST page: whether the host
+    // stack started at all, and whether *any* device enumerated (a hub counts),
+    // which tells a dead PIO-USB link apart from a controller nobody claimed.
+    struct Diag {
+        uint8_t mounts = 0;        // tuh_mount_cb calls, any device (saturates)
+        uint8_t umounts = 0;
+        uint16_t lastVid = 0;
+        uint16_t lastPid = 0;
+    };
+    static Diag diag;
+    bool isReady() const { return tuh_ready; }
+    uint8_t listenerCount() const { return (uint8_t)(listeners.size() > 255 ? 255 : listeners.size()); }
+    bool rootConnected() const;
     
 private:
     USBHostManager() : tuh_ready(false), core0Ready(false), core1Ready(false) {}
