@@ -3,6 +3,10 @@
 // GP2040 includes
 #include "gp2040.h"
 #include "helper.h"
+#include "hostlighting.h"
+#include "keyboardinterface.h"
+#include "lightingreport.h"
+#include "usbfunctionmanager.h"
 #include "system.h"
 #include "enums.pb.h"
 
@@ -14,6 +18,7 @@
 #include "usbhostmanager.h"
 
 // Inputs for Core0
+#include "addons/absolute_analog.h"
 #include "addons/analog.h"
 #include "addons/bootsel_button.h"
 #include "addons/focus_mode.h"
@@ -128,9 +133,15 @@ void GP2040::setup() {
 	addons.LoadAddon(new TG16padInput());
 
 	// Input override addons
+	addons.LoadAddon(new AbsoluteAnalogAddon()); // Overrides analog stick input
 	addons.LoadAddon(new ReverseInput());
 	addons.LoadAddon(new TurboInput()); // Turbo overrides button states and should be close to the end
 	addons.LoadAddon(new InputMacro());
+
+	KeyboardHostAddon* keyboardHost = (KeyboardHostAddon*)addons.GetAddon(KeyboardHostName);
+	if (keyboardHost) {
+		keyboardHost->waitForBootInput();
+	}
 
 	// Use the old method of selecting input mode via mapped button, i.e. AFTER initializing GPIO
 	// pins with the currently active profile. Calling this even if the GPIO-mapped selection is
@@ -159,13 +170,26 @@ void GP2040::setup() {
 		if (inputModeChanged) gamepad->setInputMode(inputMode);
 
 		// save to match user expectations on choosing mode at boot, and this is
-		// before USB host will be used so we can force it to ignore the check
+		// before USB host auth starts so we can force it to ignore the check
 		if (inputModeChanged || profileChanged) Storage::getInstance().save(true);
 	}
 
 	// register system event handlers
 	EventManager::getInstance().registerEventHandler(GP_EVENT_STORAGE_SAVE, GPEVENT_CALLBACK(this->handleStorageSave(event)), this);
 	EventManager::getInstance().registerEventHandler(GP_EVENT_RESTART, GPEVENT_CALLBACK(this->handleSystemReboot(event)), this);
+
+	// The USB functions are added in interface order and the active ones
+	// chosen before USB starts. Hosts bind the keyboard and the lighting
+	// report by device path, so they come first. Host Lighting lists the
+	// expander's pins as inputs only if the PCF8575 add-on loaded.
+	USBFunctionManager& usbFunctions = USBFunctionManager::getInstance();
+	usbFunctions.addFunction(KeyboardInterface::getInstance());
+	usbFunctions.addFunction(LightingReport::getInstance());
+	usbFunctions.addFunction(HostLighting::getInstance());
+	usbFunctions.addFunction(HMLConfigFunction::getInstance());
+	usbFunctions.setup();
+	HostLighting::getInstance().setup(addons.GetAddon(PCF8575AddonName) != nullptr);
+	KeyboardInterface::getInstance().setup();
 }
 
 /**
@@ -212,7 +236,7 @@ void GP2040::deinitializeStandardGpio() {
  * and to simplify this method, non-button GPIO IS NOT PRESENT in this result. Use gpio_get_all directly
  * instead, if you don't want debounced data.
  */
-void GP2040::debounceGpioGetAll() {
+void __not_in_flash_func(GP2040::debounceGpioGetAll)() {
 	Mask_t rawGpios = Storage::getInstance().getPressedGpios();
 	Mask_t pressedGpios = rawGpios & buttonGpios;
 	Gamepad* gamepad = Storage::getInstance().GetGamepad();
@@ -256,6 +280,7 @@ void __not_in_flash_func(GP2040::run)() {
 	Gamepad * gamepad = Storage::getInstance().GetGamepad();
 	Gamepad * processedGamepad = Storage::getInstance().GetProcessedGamepad();
 	GamepadState prevState;
+	USBFunctionManager& usbFunctions = USBFunctionManager::getInstance();
 
 	// Start the TinyUSB Device functionality
 	const tusb_rhport_init_t dev_init = { .role = TUSB_ROLE_DEVICE, .speed = TUSB_SPEED_AUTO };
@@ -317,11 +342,27 @@ void __not_in_flash_func(GP2040::run)() {
 		// Copy Processed Gamepad for Core1 (race condition otherwise)
 		memcpy(&processedGamepad->state, &gamepad->state, sizeof(GamepadState));
 
+		// USB function input steps. Buttons they take are hidden from the
+		// input driver and restored after it.
+		const bool inputSteps = usbFunctions.hasInputSteps();
+		const uint32_t buttons = gamepad->state.buttons;
+		const uint8_t dpad = gamepad->state.dpad;
+		if (inputSteps)
+			usbFunctions.processInputs(gamepad);
+
 		// Process Input Driver
 		bool processed = inputDriver->process(gamepad);
+		if (inputSteps) {
+			gamepad->state.buttons = buttons;
+			gamepad->state.dpad = dpad;
+		}
 
 		// TinyUSB Task update
 		tud_task();
+
+		// USB function per-pass work, after tud_task()
+		if (usbFunctions.hasActiveFunctions())
+			usbFunctions.process();
 
 		// Drain USB host events once more so a dongle response that landed
 		// during driver processing is dispatched without waiting a full loop
@@ -465,36 +506,32 @@ GP2040::BootAction GP2040::getGpioMappedBootAction() {
 
 	switch (System::takeBootMode()) {
 		case System::BootMode::GAMEPAD:
-			return action;
+			break;
 		case System::BootMode::WEBCONFIG:
 			action.inputMode = InputMode::INPUT_MODE_CONFIG;
-			return action;
+			break;
 		case System::BootMode::USB:
 			action.type = BootActionType::ENTER_USB_MODE;
-			return action;
-		default:
 			break;
-	}
-	Mask_t gpio = Storage::getInstance().getPressedGpios() & buttonGpios;
-
-	if (gpio == bootModeOptions.usbModePinMask) {
-		action.type = BootActionType::ENTER_USB_MODE;
-		return action;
-	}
-
-	if (gpio == bootModeOptions.webConfigPinMask) {
-		action.inputMode = InputMode::INPUT_MODE_CONFIG;
-		return action;
-	}
-
-	for (size_t i = 0; i < bootModeOptions.inputModeMappings_count; i++) {
-		InputModeMapping m = bootModeOptions.inputModeMappings[i];
-		if (m.pinMask < 0)
-			continue;
-		if (gpio == static_cast<Mask_t>(m.pinMask)) {
-			action.inputMode = static_cast<InputMode>(m.inputMode);
-			if (m.profileNumber > 0) {
-				action.profileNumber = m.profileNumber;
+		default: {
+			const Mask_t gpio = Storage::getInstance().getPressedGpios() & buttonGpios;
+			if (gpio == 0) {
+				break;
+			} else if (gpio == bootModeOptions.usbModePinMask) {
+				action.type = BootActionType::ENTER_USB_MODE;
+			} else if (gpio == bootModeOptions.webConfigPinMask) {
+				action.inputMode = InputMode::INPUT_MODE_CONFIG;
+			} else {
+				for (size_t i = 0; i < bootModeOptions.inputModeMappings_count; i++) {
+					const InputModeMapping& m = bootModeOptions.inputModeMappings[i];
+					if (m.pinMask <= 0 || gpio != static_cast<Mask_t>(m.pinMask))
+						continue;
+					action.inputMode = static_cast<InputMode>(m.inputMode);
+					if (m.profileNumber > 0 && Storage::getInstance().setProfile(m.profileNumber)) {
+						action.profileNumber = m.profileNumber;
+					}
+					break;
+				}
 			}
 			break;
 		}
@@ -531,16 +568,16 @@ void GP2040::RebootHotkeys::process(Gamepad* gamepad, bool configMode) {
 			noButtonsPressedTimeout = nil_time;
 		}
 	} else {
-		// Share+Options+face-button: switch input mode (assignments come from
-		// config so the BirdStrike tool can remap them; -1 disables a combo)
-		const HMLAnalogOptions& hml = Storage::getInstance().getAddonOptions().hmlAnalogOptions;
+		// Share+Options+face-button switches to the mode that holding the
+		// button at boot selects (-1 disables both)
+		const GamepadOptions& options = Storage::getInstance().getGamepadOptions();
 		const uint16_t comboBase = GAMEPAD_MASK_S1 | GAMEPAD_MASK_S2;
 		uint16_t btn = gamepad->state.buttons;
 		int32_t comboMode = -1;
-		if      (btn == (comboBase | GAMEPAD_MASK_B1)) comboMode = hml.comboModeB1;
-		else if (btn == (comboBase | GAMEPAD_MASK_B2)) comboMode = hml.comboModeB2;
-		else if (btn == (comboBase | GAMEPAD_MASK_B3)) comboMode = hml.comboModeB3;
-		else if (btn == (comboBase | GAMEPAD_MASK_B4)) comboMode = hml.comboModeB4;
+		if      (btn == (comboBase | GAMEPAD_MASK_B1)) comboMode = options.inputModeB1;
+		else if (btn == (comboBase | GAMEPAD_MASK_B2)) comboMode = options.inputModeB2;
+		else if (btn == (comboBase | GAMEPAD_MASK_B3)) comboMode = options.inputModeB3;
+		else if (btn == (comboBase | GAMEPAD_MASK_B4)) comboMode = options.inputModeB4;
 		bool comboActive = !configMode && HMLConfigChannel::isSelectableInputMode(comboMode);
 
 		if (btn == webConfigHotkeyMask || btn == bootselHotkeyMask || comboActive) {
@@ -572,7 +609,7 @@ void GP2040::RebootHotkeys::process(Gamepad* gamepad, bool configMode) {
 	}
 }
 
-void GP2040::checkRawState(const GamepadState& prevState, const GamepadState& currState) {
+void __not_in_flash_func(GP2040::checkRawState)(const GamepadState& prevState, const GamepadState& currState) {
     // buttons pressed
     if ((
         ((currState.aux & ~prevState.aux) != 0) ||
@@ -592,7 +629,7 @@ void GP2040::checkRawState(const GamepadState& prevState, const GamepadState& cu
     }
 }
 
-void GP2040::checkProcessedState(const GamepadState& prevState, const GamepadState& currState) {
+void __not_in_flash_func(GP2040::checkProcessedState)(const GamepadState& prevState, const GamepadState& currState) {
     // buttons pressed
     if ((
         ((currState.aux & ~prevState.aux) != 0) ||

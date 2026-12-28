@@ -6,6 +6,8 @@
 #include "drivers/xinput/XInputDriver.h"
 #include "drivers/shared/driverhelper.h"
 #include "drivers/shared/USBReportScheduler.h"
+#include "usbfunctionmanager.h"
+#include "BoardConfig.h"
 #include "storagemanager.h"
 #include "pico/platform.h"
 
@@ -142,10 +144,6 @@ void XInputDriver::initialize() {
         .buttons2 = 0,
         .lt = 0,
         .rt = 0,
-        .lx = GAMEPAD_JOYSTICK_MID,
-        .ly = GAMEPAD_JOYSTICK_MID,
-        .rx = GAMEPAD_JOYSTICK_MID,
-        .ry = GAMEPAD_JOYSTICK_MID,
         ._reserved = { },
     };
 
@@ -273,9 +271,6 @@ bool __not_in_flash_func(XInputDriver::process)(Gamepad * gamepad) {
     USBReportScheduler &scheduler = USBReportScheduler::getInstance();
     scheduler.beginInputProcessing();
 
-    Gamepad * processedGamepad = Storage::getInstance().GetProcessedGamepad();
-    Mask_t values = Storage::getInstance().GetGamepad()->debouncedGpio;
-
     xinputReport.buttons1 = 0
         | (gamepad->pressedUp()    ? XBOX_MASK_UP    : 0)
         | (gamepad->pressedDown()  ? XBOX_MASK_DOWN  : 0)
@@ -298,9 +293,9 @@ bool __not_in_flash_func(XInputDriver::process)(Gamepad * gamepad) {
         | (gamepad->pressedB4() ? XBOX_MASK_Y    : 0)
     ;
 
-    xinputReport.lx = static_cast<int16_t>(gamepad->state.lx) + INT16_MIN;
+    xinputReport.lx = gamepad->state.lx == GAMEPAD_JOYSTICK_MID ? 0 : gamepad->state.lx + INT16_MIN;
     xinputReport.ly = static_cast<int16_t>(~gamepad->state.ly) + INT16_MIN;
-    xinputReport.rx = static_cast<int16_t>(gamepad->state.rx) + INT16_MIN;
+    xinputReport.rx = gamepad->state.rx == GAMEPAD_JOYSTICK_MID ? 0 : gamepad->state.rx + INT16_MIN;
     xinputReport.ry = static_cast<int16_t>(~gamepad->state.ry) + INT16_MIN;
 
     if (gamepad->hasAnalogTriggers)
@@ -316,12 +311,14 @@ bool __not_in_flash_func(XInputDriver::process)(Gamepad * gamepad) {
 
     // map to Xinput for special buttons
     if (deviceType == InputModeDeviceType::INPUT_MODE_DEVICE_TYPE_WHEEL) {
+        const Mask_t values = gamepad->debouncedGpio;
         // wheel
-        if (values & buttonSteerLeft->pinMask)      { xinputReport.lx = GAMEPAD_JOYSTICK_MIN; }
-        if (values & buttonSteerRight->pinMask)     { xinputReport.lx = GAMEPAD_JOYSTICK_MAX; }
+        if (values & buttonSteerLeft->pinMask)      { xinputReport.lx = INT16_MIN; }
+        if (values & buttonSteerRight->pinMask)     { xinputReport.lx = INT16_MAX; }
         if (values & buttonBrake->pinMask)          { xinputReport.lt = GAMEPAD_TRIGGER_MAX ; }
         if (values & buttonGas->pinMask)            { xinputReport.rt = GAMEPAD_TRIGGER_MAX ; }
     } else if (deviceType == InputModeDeviceType::INPUT_MODE_DEVICE_TYPE_GUITAR) {
+        const Mask_t values = gamepad->debouncedGpio;
         // guitar
         if (values & buttonFretGreen->pinMask)      { xinputReport.buttons2 |= XBOX_MASK_A; }
         if (values & buttonFretRed->pinMask)        { xinputReport.buttons2 |= XBOX_MASK_B; }
@@ -335,9 +332,10 @@ bool __not_in_flash_func(XInputDriver::process)(Gamepad * gamepad) {
         if (values & buttonFretSoloBlue->pinMask)   { xinputReport.buttons1 |= XBOX_MASK_LS; xinputReport.buttons2 |= XBOX_MASK_X; }
         if (values & buttonFretSoloOrange->pinMask) { xinputReport.buttons1 |= XBOX_MASK_LS; xinputReport.buttons2 |= XBOX_MASK_LB; }
         
-        if (values & buttonWhammy->pinMask)         { xinputReport.rx = GAMEPAD_JOYSTICK_MAX; }
-        if (values & buttonTilt->pinMask)           { xinputReport.ry = GAMEPAD_JOYSTICK_MAX; }
+        if (values & buttonWhammy->pinMask)         { xinputReport.rx = INT16_MAX; }
+        if (values & buttonTilt->pinMask)           { xinputReport.ry = INT16_MAX; }
     } else if (deviceType == InputModeDeviceType::INPUT_MODE_DEVICE_TYPE_DRUM) {
+        const Mask_t values = gamepad->debouncedGpio;
         // drum
         if (values & buttonDrumPadRed->pinMask)     { xinputReport.buttons1 |= XBOX_MASK_RS; xinputReport.buttons2 |= XBOX_MASK_B; }
         if (values & buttonDrumPadBlue->pinMask)    { xinputReport.buttons1 |= XBOX_MASK_RS; xinputReport.buttons2 |= XBOX_MASK_X; }
@@ -385,6 +383,7 @@ bool __not_in_flash_func(XInputDriver::process)(Gamepad * gamepad) {
 
     //---------------
     if (memcmp(xinput_out_buffer, featureBuffer, XINPUT_OUT_SIZE) != 0) { // check if new write to xinput_out_buffer from xinput_xfer_callback
+        Gamepad * processedGamepad = Storage::getInstance().GetProcessedGamepad();
         memcpy(featureBuffer, xinput_out_buffer, XINPUT_OUT_SIZE);
         switch (featureBuffer[0]) {
             case 0x00:
@@ -423,6 +422,13 @@ bool __not_in_flash_func(XInputDriver::process)(Gamepad * gamepad) {
     }
 
     scheduler.endInputProcessing();
+
+    // In AUTO mode a host that enumerates but never authenticates is a PC;
+    // after a USB switch moves the composite to another host, back to stock
+    USBFunctionManager & usbFunctions = USBFunctionManager::getInstance();
+    if (usbFunctions.isXInputAutoDetect())
+        usbFunctions.processXInputAutoDetect(consoleAuthSeen);
+
     return reportSent;
 }
 
@@ -440,23 +446,24 @@ uint16_t XInputDriver::get_report(uint8_t report_id, hid_report_type_t report_ty
 
 // Only respond to vendor control xfers if we have a mounted x360 device
 bool XInputDriver::vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request_t const *request) {
-    // MS OS 1.0 feature descriptor: Windows probes this (vendor code from the
-    // 0xEE string) and binds xusb22.sys to interface 0 via the XUSB10
-    // compatible ID. Must be handled regardless of the auth driver.
-    if (request->bmRequestType_bit.type == TUSB_REQ_TYPE_VENDOR &&
-        request->bmRequestType_bit.direction == TUSB_DIR_IN &&
-        request->bRequest == REQ_GET_OS_FEATURE_DESCRIPTOR) {
-        if (request->wIndex == DESC_EXTENDED_COMPATIBLE_ID_DESCRIPTOR) {
-            if (stage == CONTROL_STAGE_SETUP) {
-                tud_control_xfer(rhport, request,
-                                 (void *)xinput_ms_compat_id_descriptor,
-                                 sizeof(xinput_ms_compat_id_descriptor));
-            }
-            return true;
+    // MS OS 1.0 feature request. Hands Windows the compatible IDs that bind the
+    // XUSB driver to interface 0 of the composite layout
+    USBFunctionManager & usbFunctions = USBFunctionManager::getInstance();
+    if (usbFunctions.isXInputCompositeActive() &&
+            (request->bmRequestType_bit.type == TUSB_REQ_TYPE_VENDOR) &&
+            (request->bRequest == REQ_GET_OS_FEATURE_DESCRIPTOR) &&
+            (request->wIndex == DESC_EXTENDED_COMPATIBLE_ID_DESCRIPTOR)) {
+        if (stage == CONTROL_STAGE_SETUP) {
+            const uint8_t * compatibleIDs = usbFunctions.getXInputCompatibleIDs();
+            return tud_control_xfer(rhport, request, (void *)compatibleIDs,
+                (uint16_t)(compatibleIDs[0] | (compatibleIDs[1] << 8)));
         }
-        return false; // no extended properties (0x0005) -> stall
+        return true;
     }
-
+    // Any XSM3 authentication request marks the host as a console
+    if ((request->bRequest >= XSM360_GET_SERIAL) && (request->bRequest <= XSM360_AUTH_KEEPALIVE)) {
+        consoleAuthSeen = true;
+    }
   // Do nothing if we have no auth driver
     if ( xAuthDriver == nullptr || !xAuthDriver->available() ) {
         return false;
@@ -505,6 +512,9 @@ bool XInputDriver::vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_co
             tud_control_xfer(rhport, request, tud_buffer, len);
         }
     } else if (request->bmRequestType_bit.direction == TUSB_DIR_OUT) {
+        if (request->bRequest == XSM360_AUTH_KEEPALIVE && request->wLength == 0) {
+            return stage != CONTROL_STAGE_SETUP || tud_control_status(rhport, request);
+        }
         if ((request->bRequest != XSM360_INIT_AUTH || request->wLength != X360_AUTHLEN_CONSOLE_INIT) &&
             (request->bRequest != XSM360_VERIFY_AUTH || request->wLength != X360_AUTHLEN_CHALLENGE)) {
             return false;
@@ -539,19 +549,22 @@ bool XInputDriver::vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_co
 }
 
 const uint16_t * XInputDriver::get_descriptor_string_cb(uint8_t index, uint16_t langid) {
+    // MS OS 1.0 string descriptor. Advertises the vendor request code Windows
+    // uses to fetch the compatible ID descriptor. Must precede the table
+    // bound, which stalls 0xEE for the stock identity.
+    if ((index == 0xEE) && USBFunctionManager::getInstance().isXInputCompositeActive())
+        return xinput_ms_os_string_descriptor;
     if (index >= TU_ARRAY_SIZE(xinput_string_descriptors))
         return nullptr;
 
     char *value;
-    // MS OS string descriptor: "MSFT100" + vendor code. 0x20 doubles as an
-    // ASCII space, so the plain string helper emits the exact byte layout
-    // (bMS_VendorCode = 0x20, bPad = 0x00).
-    if (index == 0xEE) {
-        return getStringDescriptor("MSFT100\x20", index);
+#ifdef XINPUT_COMPOSITE_PRODUCT
+    // Board name for the PC-only composite identity; consoles see the stock one
+    if (USBFunctionManager::getInstance().isXInputCompositeActive()) {
+        if (index == 1) return getStringDescriptor(XINPUT_COMPOSITE_MANUFACTURER, index);
+        if (index == 2) return getStringDescriptor(XINPUT_COMPOSITE_PRODUCT, index);
     }
-    if (index >= sizeof(xinput_string_descriptors) / sizeof(xinput_string_descriptors[0])) {
-        return nullptr;
-    }
+#endif
     // Check for override settings
     GamepadOptions & gamepadOptions = Storage::getInstance().getGamepadOptions();
     if ( gamepadOptions.usbDescOverride == true ) {
@@ -576,16 +589,20 @@ const uint16_t * XInputDriver::get_descriptor_string_cb(uint8_t index, uint16_t 
 }
 
 const uint8_t * XInputDriver::get_descriptor_device_cb() {
+    const uint8_t * baseDescriptor = xinput_device_descriptor;
+    if (USBFunctionManager::getInstance().isXInputCompositeActive()) {
+        baseDescriptor = xinput_composite_device_descriptor;
+    }
     // Check for override settings
     GamepadOptions & gamepadOptions = Storage::getInstance().getGamepadOptions();
     if ( gamepadOptions.usbOverrideID == true ) {
         static uint8_t modified_device_descriptor[18];
-        memcpy(modified_device_descriptor, xinput_device_descriptor, sizeof(xinput_device_descriptor));
+        memcpy(modified_device_descriptor, baseDescriptor, 18);
         memcpy(&modified_device_descriptor[8], (uint8_t*)&gamepadOptions.usbVendorID, sizeof(uint16_t)); // Vendor ID
         memcpy(&modified_device_descriptor[10], (uint8_t*)&gamepadOptions.usbProductID, sizeof(uint16_t)); // Product ID
         return (const uint8_t*)modified_device_descriptor;
     }
-    return xinput_device_descriptor;
+    return baseDescriptor;
 }
 
 const uint8_t * XInputDriver::get_hid_descriptor_report_cb(uint8_t itf) {
@@ -595,6 +612,12 @@ const uint8_t * XInputDriver::get_hid_descriptor_report_cb(uint8_t itf) {
 const uint8_t * XInputDriver::get_descriptor_configuration_cb(uint8_t index) {
     uint16_t configDescriptorSize = sizeof(xinput_configuration_descriptor);
     memcpy(configDescriptor, &xinput_configuration_descriptor, configDescriptorSize);
+    // The interface 0 block is identical in both layouts, so the subtype patch
+    // below lands at the same offset either way
+    USBFunctionManager & usbFunctions = USBFunctionManager::getInstance();
+    if (usbFunctions.isXInputCompositeActive()) {
+        memcpy(configDescriptor, &xinput_composite_configuration_descriptor, sizeof(xinput_composite_configuration_descriptor));
+    }
 
     // check subtype
     GamepadOptions & gamepadOptions = Storage::getInstance().getGamepadOptions();
@@ -613,7 +636,8 @@ const uint8_t * XInputDriver::get_descriptor_configuration_cb(uint8_t index) {
         configDescriptor[22] = XInputSubtype::XINPUT_SUBTYPE_GAMEPAD;
     }
 
-    return configDescriptor;
+    // The composite's USB functions follow interface 0. The stock layout has none.
+    return usbFunctions.getConfigurationDescriptor(configDescriptor);
 }
 
 const uint8_t * XInputDriver::get_descriptor_device_qualifier_cb() {

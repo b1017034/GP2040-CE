@@ -8,10 +8,13 @@
 
 #include <string.h>
 
+#include "pico.h"
 #include "tusb.h"
+#include "device/dcd.h"
 #include "drivermanager.h"
+#include "usbfunctionmanager.h"
 #include "storagemanager.h"
-#include "drivers/shared/HMLConfigChannel.h"
+#include "drivers/shared/USBReportScheduler.h"
 
 static bool usb_mounted;
 static bool usb_suspended;
@@ -30,18 +33,18 @@ const usbd_class_driver_t *usbd_app_driver_get_cb(uint8_t *driver_count) {
 }
 
 uint16_t tud_hid_get_report_cb(uint8_t itf, uint8_t report_id, hid_report_type_t report_type, uint8_t *buffer, uint16_t reqlen) {
-	// Real-time HML config channel: handled here so it works identically in
-	// every input mode (dedicated interface or in-interface feature reports)
-	if (report_type == HID_REPORT_TYPE_FEATURE && report_id == HMLConfigChannel::REPORT_GET)
-		return HMLConfigChannel::handleGet(buffer, reqlen);
+	GPUSBFunction* function = USBFunctionManager::getInstance().getFunctionForHIDInstance(itf);
+	if (function != nullptr)
+		return function->getReport(report_id, report_type, buffer, reqlen);
 	return DriverManager::getInstance().getDriver()->get_report(report_id, report_type, buffer, reqlen);
 }
 
 // Invoked when received SET_REPORT control request or
 // received data on OUT endpoint ( Report ID = 0, Type = 0 )
 void tud_hid_set_report_cb(uint8_t itf, uint8_t report_id, hid_report_type_t report_type, uint8_t const *buffer, uint16_t bufsize) {
-	if (report_type == HID_REPORT_TYPE_FEATURE && report_id == HMLConfigChannel::REPORT_SET) {
-		HMLConfigChannel::handleSet(buffer, bufsize);
+	GPUSBFunction* function = USBFunctionManager::getInstance().getFunctionForHIDInstance(itf);
+	if (function != nullptr) {
+		function->setReport(report_id, report_type, buffer, bufsize);
 		return;
 	}
 	DriverManager::getInstance().getDriver()->set_report_n(itf, report_id, report_type, buffer, bufsize);
@@ -59,6 +62,7 @@ void tud_umount_cb(void)
 {
 	usb_mounted = false;
 	usb_suspended = false;
+	USBFunctionManager::getInstance().usbUnmounted();
 }
 
 // Invoked when usb bus is suspended
@@ -67,11 +71,37 @@ void tud_umount_cb(void)
 void tud_suspend_cb(bool remote_wakeup_en) {
 	(void)remote_wakeup_en;
 	usb_suspended = true;
+	USBFunctionManager::getInstance().usbSuspended();
 }
 
 // Invoked when usb bus is resumed
 void tud_resume_cb(void) {
 	usb_suspended = false;
+}
+
+// Invoked when an IN report has been sent. TinyUSB weak callback, defined
+// only here.
+void tud_hid_report_complete_cb(uint8_t instance, uint8_t const *report, uint16_t len) {
+	(void)report;
+	(void)len;
+	GPUSBFunction* function = USBFunctionManager::getInstance().getFunctionForHIDInstance(instance);
+	if (function != nullptr)
+		function->reportComplete();
+}
+
+// Invoked for every USB device event, in interrupt context. Sets flags
+// only, read while a USB function exists or XInput AUTO decides the
+// identity. The report scheduler timestamps host reads here, so it goes first
+// and runs from RAM. TinyUSB weak callback, defined only here.
+void __not_in_flash_func(tud_event_hook_cb)(uint8_t rhport, uint32_t eventid, bool in_isr) {
+	(void)rhport;
+	if (in_isr && eventid == DCD_EVENT_XFER_COMPLETE) {
+		USBReportScheduler::getInstance().onXferCompleteIsr();
+		return; // no USB function follows transfers
+	}
+	USBFunctionManager& usbFunctions = USBFunctionManager::getInstance();
+	if (usbFunctions.hasActiveFunctions() || usbFunctions.isXInputAutoDetect())
+		usbFunctions.usbEvent(eventid);
 }
 
 // Vendor Controlled XFER occured
@@ -84,6 +114,9 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage,
 // Invoked when received GET STRING DESCRIPTOR request
 // Application return pointer to descriptor, whose contents must exist long enough for transfer to complete
 uint16_t const *tud_descriptor_string_cb(uint8_t index, uint16_t langid) {
+	const uint16_t* string = USBFunctionManager::getInstance().getString(index);
+	if (string != nullptr)
+		return string;
 	return DriverManager::getInstance().getDriver()->get_descriptor_string_cb(index, langid);
 }
 
@@ -97,14 +130,10 @@ uint8_t const *tud_descriptor_device_cb() {
 // Application return pointer to descriptor
 // Descriptor contents must exist long enough for transfer to complete
 uint8_t const *tud_hid_descriptor_report_cb(uint8_t itf) {
-	if (HMLConfigChannel::isInterfaceEnabled() && itf == HMLConfigChannel::getHidInstance())
-		return HMLConfigChannel::hml_config_report_descriptor;
+	GPUSBFunction* function = USBFunctionManager::getInstance().getFunctionForHIDInstance(itf);
+	if (function != nullptr)
+		return function->getReportDescriptor();
 	return DriverManager::getInstance().getDriver()->get_hid_descriptor_report_cb(itf);
-}
-
-// INPUT_MODE_P5GENERAL is a legacy alias that now runs the unified PS5 mode
-static bool isPS5Mode(InputMode mode) {
-	return mode == INPUT_MODE_PS5 || mode == INPUT_MODE_P5GENERAL;
 }
 
 // Rewrite the interrupt IN endpoint bInterval on interface 0 (the gamepad data
@@ -119,7 +148,7 @@ static uint8_t const *applyUsbPollRate(uint8_t const *desc) {
 	// PS5 mode presents a DualSense-compatible (composite, audio first)
 	// identity that the console checks strictly, and may fall back to the PS4
 	// path - leave its descriptors untouched
-	if (isPS5Mode(DriverManager::getInstance().getInputMode()))
+	if (DriverManager::getInstance().getInputMode() == INPUT_MODE_PS5)
 		return desc;
 
 	uint32_t pollRateHz = Storage::getInstance().getGamepadOptions().usbPollRate;
@@ -157,29 +186,15 @@ static uint8_t const *applyUsbPollRate(uint8_t const *desc) {
 	return patchedDesc;
 }
 
-// The dedicated HML config interface rides along in every mode except the
-// ones below: web-config has its own channel, PS5 mode must present its
-// DualSense-compatible descriptor unmodified to the console (no config
-// channel there; tune in another mode - settings storage is shared), and the
-// Xbox drivers negotiate MS OS 2.0 descriptors the console checks strictly.
-static bool hmlConfigItfAllowed() {
-	if (DriverManager::getInstance().isConfigMode())
-		return false;
-	InputMode mode = DriverManager::getInstance().getInputMode();
-	return !isPS5Mode(mode) &&
-	       mode != INPUT_MODE_XBONE &&
-	       mode != INPUT_MODE_XBOXORIGINAL;
-}
-
 // Invoked when received GET CONFIGURATION DESCRIPTOR
 // Application return pointer to descriptor
 // Descriptor contents must exist long enough for transfer to complete
 uint8_t const *tud_descriptor_configuration_cb(uint8_t index) {
-	uint8_t const *desc = applyUsbPollRate(DriverManager::getInstance().getDriver()->get_descriptor_configuration_cb(index));
-	if (hmlConfigItfAllowed())
-		return HMLConfigChannel::patchConfigDescriptor(desc);
-	HMLConfigChannel::disableInterface();
-	return desc;
+	uint8_t const *desc = DriverManager::getInstance().getDriver()->get_descriptor_configuration_cb(index);
+	USBFunctionManager& usbFunctions = USBFunctionManager::getInstance();
+	if (usbFunctions.isConsoleModeActive())
+		desc = usbFunctions.getConfigurationDescriptor(desc);
+	return applyUsbPollRate(desc);
 }
 
 uint8_t const* tud_descriptor_device_qualifier_cb() {

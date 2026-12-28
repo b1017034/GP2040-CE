@@ -18,6 +18,10 @@
 // Request 1ms USB polling (1000Hz) out of the box; changeable in webconfig
 #define DEFAULT_USB_POLL_RATE 1000
 
+// Name of the XInput identity that carries the config channel
+#define XINPUT_COMPOSITE_MANUFACTURER "WSK"
+#define XINPUT_COMPOSITE_PRODUCT "BirdStrike"
+
 // Real pin mappings extracted from stock GNS firmware (v0.7.12-297 fork)
 #define GPIO_PIN_08 GpioAction::BUTTON_PRESS_DOWN
 #define GPIO_PIN_09 GpioAction::BUTTON_PRESS_B2
@@ -70,8 +74,13 @@
 // Digital L2/R2 fire above this fraction of travel (percent)
 #define HML_TRIGGER_DIGITAL_PERCENT 40
 
-// Boot combos: hold button while plugging in to select input mode
-// B2 (right face) = XInput, B4 (top face) = PS4, R2 = PS5 (P5General dongle)
+// Input mode per button, used both by holding it while plugging in and by
+// Share+Options+button: x = XInput, o = PS5 (auth dongle), square = PS4,
+// triangle = Switch. R2 (boot only) = PS5.
+#define DEFAULT_INPUT_MODE_B1 INPUT_MODE_XINPUT
+#define DEFAULT_INPUT_MODE_B2 INPUT_MODE_PS5
+#define DEFAULT_INPUT_MODE_B3 INPUT_MODE_PS4
+#define DEFAULT_INPUT_MODE_B4 INPUT_MODE_SWITCH
 #define DEFAULT_INPUT_MODE_R2 INPUT_MODE_PS5
 
 // USB host port for the PS5 auth dongle (VID 0x2B81 PID 0x0101), wiring taken
