@@ -47,8 +47,7 @@ inline int32_t currentInputMode(int32_t mode) { return mode == 16 ? INPUT_MODE_P
 constexpr uint8_t REPORT_SET = 0x60;
 constexpr uint8_t REPORT_GET = 0x61;
 // v2: REBOOT / SET_INPUT_MODE commands, INFO carries current input mode
-// v3: global params 25-28, the modes of the face buttons (boot hold and
-//     Share+Options combo, GamepadOptions.inputModeB1-B4)
+// v3: global params 25-28, the modes of the Share+Options+face-button combos
 // v4 (shared with the converter firmware): INFO [10] = board kind, SELECT
 //     page 0x04 HOST and commands 0x06-0x08 (gate calibration) belong to the
 //     converter; a pad answers HOST as invalid and ignores those commands
@@ -64,7 +63,9 @@ constexpr uint8_t REPORT_GET = 0x61;
 //     map sees; used by the 8-direction angle calibration)
 //   stick params 46-48 curvesX/curvesY/curvesCount (4 custom curve slots,
 //     tenths of a percent, index = slot*10+point), 49 oversampling
-constexpr uint8_t PROTOCOL_VERSION = 5;
+// v6 (pad): P5General (16) is part of PS5; params 25-28 also set the modes the
+//     buttons select when held at boot
+constexpr uint8_t PROTOCOL_VERSION = 6;
 
 // What kind of board the tool is talking to (INFO [10], v4+)
 enum HMLBoardKind : uint8_t {
