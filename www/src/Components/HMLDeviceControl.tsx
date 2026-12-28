@@ -1,6 +1,7 @@
 // HML device / hardware settings: ADS8332 channel assignment + live raw
 // monitor + PS button threshold. Fetches/saves the HML analog options itself
-// (GET-merge-POST so it never clobbers the stick-settings tab).
+// (the firmware keeps the fields a POST leaves out). Stick tuning lives in the
+// BirdStrike Config Tool.
 import { useEffect, useState, useCallback } from 'react';
 import { Alert, Button, Card, Col, Form, ProgressBar, Row } from 'react-bootstrap';
 import Http from '../Services/Http';
@@ -52,11 +53,7 @@ export default function HMLDeviceControl() {
 	const save = useCallback(async () => {
 		if (!dev) return;
 		try {
-			const { data } = await Http.get(`${baseUrl}/api/getHMLAnalogOptions`);
-			// keep other tabs' domains (sticks, lightbar, dongle) intact
-			const { usbHostEnabled, usbHostDp, ...body } = { ...data, ...dev,
-				enabled: dev.enabled ? 1 : 0 };
-			await Http.post(`${baseUrl}/api/setHMLAnalogOptions`, body);
+			await Http.post(`${baseUrl}/api/setHMLAnalogOptions`, { ...dev, enabled: !!dev.enabled });
 			setMsg('保存しました。再起動後に有効になります。');
 		} catch {
 			setMsg('保存に失敗しました');
@@ -80,6 +77,13 @@ export default function HMLDeviceControl() {
 
 	return (
 		<div>
+			<Alert variant="info">
+				スティックの調整（キャリブレーション、感度カーブ、フィルター、角度補正）は{' '}
+				<a className="alert-link" href="https://asarchy.github.io/birdstrike-config/" target="_blank" rel="noreferrer">
+					BirdStrike Config Tool
+				</a>
+				で行います。ゲームモード（XInputなど）で接続してください。
+			</Alert>
 			<Card className="mb-3">
 				<Card.Header>チャンネル割り当て</Card.Header>
 				<Card.Body>

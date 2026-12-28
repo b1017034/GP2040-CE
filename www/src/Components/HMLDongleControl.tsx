@@ -23,8 +23,7 @@ export default function HMLDongleControl() {
 	const save = useCallback(async () => {
 		if (!d) return;
 		try {
-			const { data } = await Http.get(`${baseUrl}/api/getHMLAnalogOptions`);
-			await Http.post(`${baseUrl}/api/setHMLAnalogOptions`, { ...data, ...d });
+			await Http.post(`${baseUrl}/api/setHMLAnalogOptions`, d);
 			setMsg('保存しました。再起動後に有効になります。');
 		} catch {
 			setMsg('保存に失敗しました');
@@ -42,7 +41,7 @@ export default function HMLDongleControl() {
 				checked={!!d.usbHostEnabled}
 				onChange={(e) => setD({ ...d, usbHostEnabled: e.target.checked })} />
 			<Form.Text className="text-muted d-block mb-3">
-				P5 Generalモード（R2ホールド起動）はドングル(VID 0x2B81)が必須。
+				PS5モード（起動時に○かR2をホールド）で本体に接続するには認証ドングルが必要です。
 				このスイッチは「周辺機器マッピング」のUSB0設定と連動します。保存後、再起動で有効。
 			</Form.Text>
 			<Button onClick={save}>保存</Button>

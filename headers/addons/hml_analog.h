@@ -125,9 +125,6 @@ public:
 
     // Synchronous read for webconfig mode (addon loop does not run there)
     static bool webRead();
-    // Burst-sample all channels at rest and report per-channel min/max
-    // (webconfig noise measurement for the stabilization gate)
-    static bool noiseSample(uint16_t* mn, uint16_t* mx, int iterations);
     // Drive the lightbar from the webconfig loop (Core0 add-ons are skipped there)
     static void lightbarTick();
     static HMLAnalogAddon* instance;

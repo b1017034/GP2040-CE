@@ -48,9 +48,7 @@ export default function HMLLightbarControl({
 	const saveStandalone = useCallback(async () => {
 		if (!local) return;
 		try {
-			// merge into the full HML options so we don't wipe other fields
-			const { data } = await Http.get(`${baseUrl}/api/getHMLAnalogOptions`);
-			await Http.post(`${baseUrl}/api/setHMLAnalogOptions`, { ...data, ...local });
+			await Http.post(`${baseUrl}/api/setHMLAnalogOptions`, local);
 			setMsg('保存しました。再起動後、この色で常時点灯します。');
 		} catch {
 			setMsg('保存に失敗しました');
