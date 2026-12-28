@@ -380,7 +380,8 @@ static uint16_t switch2pro_open(uint8_t rhport, tusb_desc_interface_t const *itf
     uint16_t len = 0;
     while (p < end) {
         const uint8_t type = tu_desc_type(p);
-        if (len > 0 && type == TUSB_DESC_INTERFACE_ASSOCIATION)
+        // Stop at the next interface, which may be a USB function without an IAD
+        if (len > 0 && (type == TUSB_DESC_INTERFACE_ASSOCIATION || type == TUSB_DESC_INTERFACE))
             break;
         if (type == TUSB_DESC_ENDPOINT) {
             tusb_desc_endpoint_t const *ep = (tusb_desc_endpoint_t const *)p;
