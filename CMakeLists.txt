@@ -268,14 +268,19 @@ src/display/GPGFX_UI.cpp
 src/drivermanager.cpp
 src/eventmanager.cpp
 src/layoutmanager.cpp
+src/hostlighting.cpp
+src/keyboardinterface.cpp
+src/lightingreport.cpp
 src/peripheralmanager.cpp
 src/storagemanager.cpp
 src/system.cpp
 src/usbdriver.cpp
+src/usbfunctionmanager.cpp
 src/usbhostmanager.cpp
 src/config_legacy.cpp
 src/config_utils.cpp
 src/webconfig.cpp
+src/addons/absolute_analog.cpp
 src/addons/analog.cpp
 src/addons/board_led.cpp
 src/addons/bootsel_button.cpp
@@ -345,6 +350,7 @@ ADS1219
 ADS1256
 ADS8332
 NeoPico
+Noisy
 QuadratureEncoder
 ArduinoJson
 rndis

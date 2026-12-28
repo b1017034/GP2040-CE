@@ -31,20 +31,24 @@
 
 #include <stdint.h>
 #include "enums.pb.h"
+#include "gpusbfunction.h"
+#include "inputmodes.h"
 
 namespace HMLConfigChannel {
 
 // InputMode values that can be selected from the config tool / mode combos
-// (gaps in the enum and INPUT_MODE_CONFIG are rejected)
 inline bool isSelectableInputMode(int32_t mode) {
-    return (mode >= INPUT_MODE_XINPUT && mode <= INPUT_MODE_SINPUT) ||
-           mode == INPUT_MODE_SWITCH2_PRO;
+    return mode >= 0 && mode != INPUT_MODE_CONFIG && inputModeAttributes((InputMode)mode) != nullptr;
 }
+
+// Old tools still offer P5General (16), which is now part of the PS5 mode
+inline int32_t currentInputMode(int32_t mode) { return mode == 16 ? INPUT_MODE_PS5 : mode; }
 
 constexpr uint8_t REPORT_SET = 0x60;
 constexpr uint8_t REPORT_GET = 0x61;
 // v2: REBOOT / SET_INPUT_MODE commands, INFO carries current input mode
-// v3: comboModeB1-B4 global params (Share+Options+face-button mode switch)
+// v3: global params 25-28, the modes of the face buttons (boot hold and
+//     Share+Options combo, GamepadOptions.inputModeB1-B4)
 // v4 (shared with the converter firmware): INFO [10] = board kind, SELECT
 //     page 0x04 HOST and commands 0x06-0x08 (gate calibration) belong to the
 //     converter; a pad answers HOST as invalid and ignores those commands
@@ -75,48 +79,34 @@ void handleSet(const uint8_t *buffer, uint16_t bufsize);
 // Fills buffer (up to reqlen) and returns the number of bytes written.
 uint16_t handleGet(uint8_t *buffer, uint16_t reqlen);
 
-// Standalone report descriptor for the dedicated config HID interface
-// (= HML_CONFIG_REPORT_DESC_BLOCK as an array)
-extern const uint8_t hml_config_report_descriptor[];
-extern const uint16_t hml_config_report_descriptor_len;
-
-// Append a dedicated config HID interface (interface + HID + interrupt-IN
-// endpoint descriptors) to a configuration descriptor. Returns a patched RAM
-// copy and records which tinyusb HID instance the new interface will get, or
-// the original pointer unchanged if patching is not possible. Call once per
-// GET_CONFIGURATION_DESCRIPTOR; the returned buffer stays valid until the
-// next call.
-const uint8_t *patchConfigDescriptor(const uint8_t *desc);
-
-// Mark the dedicated interface as absent (modes that must not grow extra
-// interfaces, e.g. PS5, keep their descriptor untouched)
-void disableInterface();
-
-// True if the last enumerated configuration includes the dedicated interface
-bool isInterfaceEnabled();
-// tinyusb HID instance index of the dedicated interface (valid when enabled)
-uint8_t getHidInstance();
-
-// Report-descriptor snippet declaring the two feature reports as a top-level
-// vendor collection; append after the last collection of a driver's report
-// descriptor (and grow the descriptor lengths accordingly).
-#define HML_CONFIG_REPORT_DESC_BLOCK \
-    0x06, 0x60, 0xFF,  /* Usage Page (Vendor Defined 0xFF60) */ \
-    0x09, 0x01,        /* Usage (0x01) */ \
-    0xA1, 0x01,        /* Collection (Application) */ \
-    0x85, 0x60,        /*   Report ID (0x60) */ \
-    0x09, 0x02,        /*   Usage (0x02) */ \
-    0x15, 0x00,        /*   Logical Minimum (0) */ \
-    0x26, 0xFF, 0x00,  /*   Logical Maximum (255) */ \
-    0x75, 0x08,        /*   Report Size (8) */ \
-    0x95, 0x3F,        /*   Report Count (63) */ \
-    0xB1, 0x02,        /*   Feature (Data,Var,Abs) */ \
-    0x85, 0x61,        /*   Report ID (0x61) */ \
-    0x09, 0x03,        /*   Usage (0x03) */ \
-    0x95, 0x3F,        /*   Report Count (63) */ \
-    0xB1, 0x02,        /*   Feature (Data,Var,Abs) */ \
-    0xC0               /* End Collection */
-
 } // namespace HMLConfigChannel
+
+// The channel's HID interface. It follows every input mode except PS5, Xbox
+// One and the original Xbox, whose consoles check the descriptors strictly.
+// Settings are shared, so those are tuned from another mode. XInput takes the
+// PC-only composite identity for it.
+class HMLConfigFunction : public GPUSBFunction {
+public:
+    HMLConfigFunction(HMLConfigFunction const&) = delete;
+    void operator=(HMLConfigFunction const&) = delete;
+    static HMLConfigFunction& getInstance() {
+        static HMLConfigFunction instance;
+        return instance;
+    }
+
+    USBFunctionSetting setting(InputMode mode) override;
+    const uint8_t* getReportDescriptor() override;
+    uint16_t getReportDescriptorLength() override;
+    bool hasOutEndpoint() override { return false; }
+    bool allowsConsoleModes() override { return true; }
+    // Everything runs over EP0 feature reports; the endpoint only exists
+    // because HID requires one
+    uint8_t getInterval() override { return 10; }
+    uint16_t getReport(uint8_t report_id, hid_report_type_t report_type, uint8_t* buffer, uint16_t reqlen) override;
+    void setReport(uint8_t report_id, hid_report_type_t report_type, const uint8_t* buffer, uint16_t bufsize) override;
+
+private:
+    HMLConfigFunction() = default;
+};
 
 #endif

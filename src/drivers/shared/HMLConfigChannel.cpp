@@ -11,10 +11,16 @@
 #include "events/GPRestartEvent.h"
 #include "addons/hml_analog.h"
 #include "config.pb.h"
+#include "BoardConfig.h"
+
+#ifndef HML_ANALOG_ENABLED
+#define HML_ANALOG_ENABLED 0
+#endif
 
 namespace {
 
-enum ParamKind : uint8_t { PK_U32, PK_I32, PK_BOOL };
+// PK_MODE: an InputMode in GamepadOptions, whatever the target's struct
+enum ParamKind : uint8_t { PK_U32, PK_I32, PK_BOOL, PK_MODE };
 
 struct ParamDef {
     uint8_t id;         // proto field number
@@ -97,10 +103,10 @@ static const ParamDef globalParams[] = {
     P_SCALAR(HMLAnalogOptions, 21, lightbarEnabled, PK_BOOL),
     P_SCALAR(HMLAnalogOptions, 23, lightbarBrightness, PK_U32),
     P_SCALAR(HMLAnalogOptions, 24, lightbarColor, PK_U32),
-    P_SCALAR(HMLAnalogOptions, 25, comboModeB1, PK_I32),
-    P_SCALAR(HMLAnalogOptions, 26, comboModeB2, PK_I32),
-    P_SCALAR(HMLAnalogOptions, 27, comboModeB3, PK_I32),
-    P_SCALAR(HMLAnalogOptions, 28, comboModeB4, PK_I32),
+    P_SCALAR(GamepadOptions, 25, inputModeB1, PK_MODE),
+    P_SCALAR(GamepadOptions, 26, inputModeB2, PK_MODE),
+    P_SCALAR(GamepadOptions, 27, inputModeB3, PK_MODE),
+    P_SCALAR(GamepadOptions, 28, inputModeB4, PK_MODE),
 };
 
 // target 0/1/2 -> (base pointer, table, table size); returns false if invalid
@@ -139,8 +145,11 @@ static bool readParam(const uint8_t *base, const ParamDef &def, uint8_t index, i
     } else if (index >= def.maxCount) {
         return false;
     }
+    if (def.kind == PK_MODE)
+        base = (const uint8_t *)&Storage::getInstance().getGamepadOptions();
     const uint8_t *p = base + def.offset;
     switch (def.kind) {
+    case PK_MODE:
     case PK_U32: out = (int32_t)((const uint32_t *)p)[index]; return true;
     case PK_I32: out = ((const int32_t *)p)[index]; return true;
     case PK_BOOL: out = ((const bool *)p)[index] ? 1 : 0; return true;
@@ -154,8 +163,14 @@ static bool writeParam(uint8_t *base, const ParamDef &def, uint8_t index, int32_
     } else if (index >= def.maxCount) {
         return false;
     }
+    if (def.kind == PK_MODE) {
+        value = HMLConfigChannel::currentInputMode(value);
+        if (value != -1 && !HMLConfigChannel::isSelectableInputMode(value)) return false;
+        base = (uint8_t *)&Storage::getInstance().getGamepadOptions();
+    }
     uint8_t *p = base + def.offset;
     switch (def.kind) {
+    case PK_MODE:
     case PK_U32: ((uint32_t *)p)[index] = (uint32_t)value; break;
     case PK_I32: ((int32_t *)p)[index] = value; break;
     case PK_BOOL: ((bool *)p)[index] = (value != 0); break;
@@ -196,81 +211,6 @@ constexpr uint8_t DUMP_PER_PAGE = 9; // 9 x (id, idx, i32) = 54 bytes + header
 
 namespace HMLConfigChannel {
 
-const uint8_t hml_config_report_descriptor[] = { HML_CONFIG_REPORT_DESC_BLOCK };
-const uint16_t hml_config_report_descriptor_len = sizeof(hml_config_report_descriptor);
-
-static uint8_t patchedDesc[512];
-static bool itfEnabled = false;
-static uint8_t hidInstance = 0;
-
-void disableInterface() { itfEnabled = false; }
-bool isInterfaceEnabled() { return itfEnabled; }
-uint8_t getHidInstance() { return hidInstance; }
-
-const uint8_t *patchConfigDescriptor(const uint8_t *desc) {
-    itfEnabled = false;
-    if (desc == nullptr)
-        return desc;
-
-    constexpr uint16_t ADD_LEN = 9 + 9 + 7; // interface + HID + endpoint
-    uint16_t totalLength = (uint16_t)(desc[2] | (desc[3] << 8));
-    if (totalLength < 9 || totalLength + ADD_LEN > (uint16_t)sizeof(patchedDesc))
-        return desc;
-
-    // Scan for IN endpoints in use and existing HID-class interfaces: the new
-    // interface needs a free interrupt-IN endpoint, and its tinyusb HID
-    // instance index equals the number of HID interfaces claimed before it.
-    uint16_t pos = 0;
-    uint16_t inEpMask = 0;
-    uint8_t hidCount = 0;
-    while (pos + 2 <= totalLength) {
-        uint8_t len = desc[pos];
-        uint8_t type = desc[pos + 1];
-        if (len < 2 || pos + len > totalLength)
-            return desc; // malformed, leave untouched
-        if (type == TUSB_DESC_INTERFACE && len >= 9) {
-            if (desc[pos + 3] == 0 && desc[pos + 5] == TUSB_CLASS_HID)
-                hidCount++;
-        } else if (type == TUSB_DESC_ENDPOINT && len >= 7) {
-            uint8_t epAddr = desc[pos + 2];
-            if (epAddr & TUSB_DIR_IN_MASK)
-                inEpMask |= (1u << (epAddr & 0x0F));
-        }
-        pos += len;
-    }
-    int epNum = -1;
-    for (int i = 1; i < 16; i++) {
-        if (!(inEpMask & (1u << i))) { epNum = i; break; }
-    }
-    if (epNum < 0)
-        return desc;
-
-    memcpy(patchedDesc, desc, totalLength);
-    uint8_t itfNum = patchedDesc[4]; // bNumInterfaces == next free number
-    uint8_t *p = patchedDesc + totalLength;
-    // Interface descriptor: HID class, no subclass/protocol
-    p[0] = 9; p[1] = TUSB_DESC_INTERFACE; p[2] = itfNum; p[3] = 0;
-    p[4] = 1; p[5] = TUSB_CLASS_HID; p[6] = 0; p[7] = 0; p[8] = 0;
-    // HID descriptor
-    p[9] = 9; p[10] = 0x21; p[11] = 0x11; p[12] = 0x01; p[13] = 0; p[14] = 1;
-    p[15] = 0x22;
-    p[16] = (uint8_t)(hml_config_report_descriptor_len & 0xFF);
-    p[17] = (uint8_t)(hml_config_report_descriptor_len >> 8);
-    // Interrupt IN endpoint (required by the HID class; never actually used —
-    // all traffic runs over EP0 feature reports)
-    p[18] = 7; p[19] = TUSB_DESC_ENDPOINT; p[20] = (uint8_t)(0x80 | epNum);
-    p[21] = TUSB_XFER_INTERRUPT; p[22] = 8; p[23] = 0; p[24] = 10;
-
-    totalLength += ADD_LEN;
-    patchedDesc[2] = (uint8_t)(totalLength & 0xFF);
-    patchedDesc[3] = (uint8_t)(totalLength >> 8);
-    patchedDesc[4] = itfNum + 1;
-
-    hidInstance = hidCount;
-    itfEnabled = true;
-    return patchedDesc;
-}
-
 void handleSet(const uint8_t *buffer, uint16_t bufsize) {
     if (bufsize < 1) return;
 
@@ -304,9 +244,10 @@ void handleSet(const uint8_t *buffer, uint16_t bufsize) {
     }
     case 0x05: { // SET_INPUT_MODE: persist and reboot into the new driver
         if (bufsize < 2) return;
-        if (!isSelectableInputMode(buffer[1])) return;
+        const int32_t mode = currentInputMode(buffer[1]);
+        if (!isSelectableInputMode(mode)) return;
         GamepadOptions &gamepadOptions = Storage::getInstance().getGamepadOptions();
-        gamepadOptions.inputMode = (InputMode)buffer[1];
+        gamepadOptions.inputMode = (InputMode)mode;
         EventManager::getInstance().triggerEvent(new GPStorageSaveEvent(true, true));
         break;
     }
@@ -437,3 +378,50 @@ uint16_t handleGet(uint8_t *buffer, uint16_t reqlen) {
 }
 
 } // namespace HMLConfigChannel
+
+static const uint8_t reportDescriptor[] = {
+    0x06, 0x60, 0xFF,  // Usage Page (Vendor Defined 0xFF60)
+    0x09, 0x01,        // Usage (0x01)
+    0xA1, 0x01,        // Collection (Application)
+    0x85, HMLConfigChannel::REPORT_SET, //   Report ID
+    0x09, 0x02,        //   Usage (0x02)
+    0x15, 0x00,        //   Logical Minimum (0)
+    0x26, 0xFF, 0x00,  //   Logical Maximum (255)
+    0x75, 0x08,        //   Report Size (8)
+    0x95, 0x3F,        //   Report Count (63)
+    0xB1, 0x02,        //   Feature (Data,Var,Abs)
+    0x85, HMLConfigChannel::REPORT_GET, //   Report ID
+    0x09, 0x03,        //   Usage (0x03)
+    0x95, 0x3F,        //   Report Count (63)
+    0xB1, 0x02,        //   Feature (Data,Var,Abs)
+    0xC0               // End Collection
+};
+
+USBFunctionSetting HMLConfigFunction::setting(InputMode mode) {
+    // On an HML board the channel stays up with the add-on disabled, so the
+    // tool can enable it again
+    if (!HML_ANALOG_ENABLED && !Storage::getInstance().getAddonOptions().hmlAnalogOptions.enabled)
+        return USBFunctionSetting::OFF;
+    switch (mode) {
+    case INPUT_MODE_PS5:
+    case INPUT_MODE_XBONE:
+    case INPUT_MODE_XBOXORIGINAL:
+    case INPUT_MODE_CONFIG:
+        return USBFunctionSetting::OFF;
+    default:
+        return USBFunctionSetting::ON;
+    }
+}
+
+const uint8_t* HMLConfigFunction::getReportDescriptor() { return reportDescriptor; }
+uint16_t HMLConfigFunction::getReportDescriptorLength() { return sizeof(reportDescriptor); }
+
+uint16_t HMLConfigFunction::getReport(uint8_t report_id, hid_report_type_t report_type, uint8_t* buffer, uint16_t reqlen) {
+    if (report_type != HID_REPORT_TYPE_FEATURE || report_id != HMLConfigChannel::REPORT_GET) return 0;
+    return HMLConfigChannel::handleGet(buffer, reqlen);
+}
+
+void HMLConfigFunction::setReport(uint8_t report_id, hid_report_type_t report_type, const uint8_t* buffer, uint16_t bufsize) {
+    if (report_type == HID_REPORT_TYPE_FEATURE && report_id == HMLConfigChannel::REPORT_SET)
+        HMLConfigChannel::handleSet(buffer, bufsize);
+}
