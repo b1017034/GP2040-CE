@@ -537,42 +537,6 @@ bool HMLAnalogAddon::webRead() {
     return true;
 }
 
-bool HMLAnalogAddon::noiseSample(uint16_t* mn, uint16_t* mx, int iterations) {
-    if (instance == nullptr || instance->ads == nullptr) return false;
-    uint16_t ch[ADS8332_CHANNEL_COUNT];
-    for (int i = 0; i < ADS8332_CHANNEL_COUNT; i++) { mn[i] = 0xFFFF; mx[i] = 0; }
-    // Reference per channel: wait for a full median window, then take the
-    // median of a few published values. Readings further than
-    // ADS8332_GLITCH_COUNTS from it are corrupted frames (seen in web-config,
-    // where the network stack interrupts the SPI bursts), not stick noise -
-    // counting them would store a huge gate band and freeze the stick.
-    for (int it = 0; it < 64 && !instance->ads->scanCompleted; it++) instance->ads->readAll(ch);
-    if (!instance->ads->scanCompleted) return false;
-    uint16_t ref[ADS8332_CHANNEL_COUNT];
-    {
-        uint16_t s[5][ADS8332_CHANNEL_COUNT];
-        for (int k = 0; k < 5; k++) { instance->ads->readAll(ch); memcpy(s[k], ch, sizeof(ch)); }
-        for (int i = 0; i < ADS8332_CHANNEL_COUNT; i++) {
-            uint16_t v[5];
-            for (int k = 0; k < 5; k++) v[k] = s[k][i];
-            std::sort(v, v + 5);
-            ref[i] = v[2];
-        }
-    }
-    for (int it = 0; it < iterations; it++) {
-        instance->ads->readAll(ch);
-        for (int i = 0; i < ADS8332_CHANNEL_COUNT; i++) {
-            int32_t d = (int32_t)ch[i] - (int32_t)ref[i];
-            if (d > ADS8332_GLITCH_COUNTS || d < -ADS8332_GLITCH_COUNTS) continue;
-            if (ch[i] < mn[i]) mn[i] = ch[i];
-            if (ch[i] > mx[i]) mx[i] = ch[i];
-        }
-    }
-    for (int i = 0; i < ADS8332_CHANNEL_COUNT; i++)
-        if (mn[i] > mx[i]) { mn[i] = mx[i] = ref[i]; } // every reading rejected
-    return true;
-}
-
 // Runs right after the USB report was queued (see header): fetch the next
 // frame's samples.
 void __not_in_flash_func(HMLAnalogAddon::postprocess)(bool sent) {

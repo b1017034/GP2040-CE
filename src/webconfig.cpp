@@ -3456,124 +3456,13 @@ std::string getMemoryReport()
 static bool _abortGetHeldPins = false;
 
 
-// ---- HML Analog (ADS8332 sticks + RC filter) ----
+// ---- HML Analog: wiring only (channels, pins, lightbar, dongle port) ----
+// Stick tuning belongs to the BirdStrike Config Tool (HMLConfigChannel).
 #include "addons/hml_analog.h"
-
-static void hmlStickToJson(JsonObject o, const HMLStickOptions& s)
-{
-    o["calMinX"] = s.calMinX; o["calCenterX"] = s.calCenterX; o["calMaxX"] = s.calMaxX;
-    o["calMinY"] = s.calMinY; o["calCenterY"] = s.calCenterY; o["calMaxY"] = s.calMaxY;
-    o["innerDeadzone"] = s.innerDeadzone;
-    o["outerDeadzone"] = s.outerDeadzone;
-    o["curvePreset"] = s.curvePreset;
-    o["curvePointCount"] = s.curvePointCount;
-    // The web UI edits one custom curve in whole percent: show slot 0 of the
-    // 4-slot tenths curves (the config tool edits all four)
-    JsonArray cx = o.createNestedArray("curveX");
-    JsonArray cy = o.createNestedArray("curveY");
-    for (unsigned i = 0; i < 10 && i < s.curvesX_count; i++) cx.add((s.curvesX[i] + 5) / 10);
-    for (unsigned i = 0; i < 10 && i < s.curvesY_count; i++) cy.add((s.curvesY[i] + 5) / 10);
-    if (s.curvesCount_count > 0) o["curvePointCount"] = s.curvesCount[0];
-    o["rcFilterStrength"] = s.rcFilterStrength;
-    o["rcSnapback"] = s.rcSnapback;
-    o["rcAdvanced"] = s.rcAdvanced;
-    o["rcCurvePointCount"] = s.rcCurvePointCount;
-    JsonArray rx = o.createNestedArray("rcCurveX");
-    JsonArray ry = o.createNestedArray("rcCurveY");
-    for (unsigned i = 0; i < s.rcCurveX_count; i++) rx.add(s.rcCurveX[i]);
-    for (unsigned i = 0; i < s.rcCurveY_count; i++) ry.add(s.rcCurveY[i]);
-    o["rcVelocityMult100"] = s.rcVelocityMult100;
-    o["invertX"] = s.invertX;
-    o["invertY"] = s.invertY;
-    o["diagScaleX"] = s.diagScaleX;
-    o["diagScaleY"] = s.diagScaleY;
-    o["noiseSuppress"] = s.noiseSuppress;
-    o["noiseX"] = s.noiseX;
-    o["noiseY"] = s.noiseY;
-    o["scaleUp"] = s.scaleUp;
-    o["scaleDown"] = s.scaleDown;
-    o["scaleLeft"] = s.scaleLeft;
-    o["scaleRight"] = s.scaleRight;
-    o["innerX"] = s.innerX; o["innerY"] = s.innerY;
-    o["outerX"] = s.outerX; o["outerY"] = s.outerY;
-    o["antiX"] = s.antiX; o["antiY"] = s.antiY;
-    o["resolution"] = s.resolution;
-    o["delayMs"] = s.delayMs;
-    o["angleOffset100"] = s.angleOffset100;
-    o["angleSnap"] = s.angleSnap;
-    o["angleMapCount"] = s.angleMapCount;
-    o["angleMapEnable"] = s.angleMapEnable;
-    JsonArray ai = o.createNestedArray("angleMapIn100");
-    JsonArray ao = o.createNestedArray("angleMapOut100");
-    JsonArray ad = o.createNestedArray("angleMapDz100");
-    for (unsigned i = 0; i < s.angleMapIn100_count; i++) ai.add(s.angleMapIn100[i]);
-    for (unsigned i = 0; i < s.angleMapOut100_count; i++) ao.add(s.angleMapOut100[i]);
-    for (unsigned i = 0; i < s.angleMapDz100_count; i++) ad.add(s.angleMapDz100[i]);
-}
-
-static void hmlStickFromJson(JsonVariant o, HMLStickOptions& s)
-{
-    s.calMinX = o["calMinX"]; s.calCenterX = o["calCenterX"]; s.calMaxX = o["calMaxX"];
-    s.calMinY = o["calMinY"]; s.calCenterY = o["calCenterY"]; s.calMaxY = o["calMaxY"];
-    s.innerDeadzone = o["innerDeadzone"];
-    s.outerDeadzone = o["outerDeadzone"];
-    s.curvePreset = o["curvePreset"];
-    s.curvePointCount = o["curvePointCount"];
-    JsonArray cx = o["curveX"], cy = o["curveY"];
-    s.curveX_count = 0; s.curveY_count = 0;
-    for (unsigned i = 0; i < cx.size() && i < 10; i++) { s.curveX[i] = cx[i]; s.curveX_count++; }
-    for (unsigned i = 0; i < cy.size() && i < 10; i++) { s.curveY[i] = cy[i]; s.curveY_count++; }
-    // Mirror the web UI's curve into slot 0 of the tenths curves
-    if (s.curvesX_count < 10) s.curvesX_count = 10;
-    if (s.curvesY_count < 10) s.curvesY_count = 10;
-    if (s.curvesCount_count < 1) s.curvesCount_count = 1;
-    for (unsigned i = 0; i < 10; i++) {
-        s.curvesX[i] = i < s.curveX_count ? std::min<uint32_t>(s.curveX[i], 100) * 10 : 0;
-        s.curvesY[i] = i < s.curveY_count ? std::min<uint32_t>(s.curveY[i], 100) * 10 : 0;
-    }
-    s.curvesCount[0] = std::min<uint32_t>(s.curvePointCount ? s.curvePointCount : s.curveX_count, 10);
-    s.rcFilterStrength = o["rcFilterStrength"];
-    s.rcSnapback = o["rcSnapback"];
-    s.rcAdvanced = o["rcAdvanced"];
-    s.rcCurvePointCount = o["rcCurvePointCount"];
-    JsonArray rx = o["rcCurveX"], ry = o["rcCurveY"];
-    s.rcCurveX_count = 0; s.rcCurveY_count = 0;
-    for (unsigned i = 0; i < rx.size() && i < 7; i++) { s.rcCurveX[i] = rx[i]; s.rcCurveX_count++; }
-    for (unsigned i = 0; i < ry.size() && i < 7; i++) { s.rcCurveY[i] = ry[i]; s.rcCurveY_count++; }
-    s.rcVelocityMult100 = o["rcVelocityMult100"];
-    s.invertX = o["invertX"];
-    s.invertY = o["invertY"];
-    s.diagScaleX = o["diagScaleX"];
-    s.diagScaleY = o["diagScaleY"];
-    s.noiseSuppress = o["noiseSuppress"];
-    s.noiseX = o["noiseX"];
-    s.noiseY = o["noiseY"];
-    s.scaleUp = o["scaleUp"] | 100u;
-    s.scaleDown = o["scaleDown"] | 100u;
-    s.scaleLeft = o["scaleLeft"] | 100u;
-    s.scaleRight = o["scaleRight"] | 100u;
-    s.innerX = o["innerX"] | 0u;
-    s.innerY = o["innerY"] | 0u;
-    s.outerX = o["outerX"] | 100u;
-    s.outerY = o["outerY"] | 100u;
-    s.antiX = o["antiX"] | 0u;
-    s.antiY = o["antiY"] | 0u;
-    s.resolution = o["resolution"] | 0u;
-    s.delayMs = o["delayMs"] | 0u;
-    s.angleOffset100 = o["angleOffset100"] | 0;
-    s.angleSnap = o["angleSnap"] | 0u;
-    s.angleMapCount = o["angleMapCount"] | 0u;
-    s.angleMapEnable = o["angleMapEnable"] | 0u;
-    JsonArray ai = o["angleMapIn100"], ao = o["angleMapOut100"], ad = o["angleMapDz100"];
-    s.angleMapIn100_count = 0; s.angleMapOut100_count = 0; s.angleMapDz100_count = 0;
-    for (unsigned i = 0; i < ai.size() && i < 16; i++) { s.angleMapIn100[i] = ai[i]; s.angleMapIn100_count++; }
-    for (unsigned i = 0; i < ao.size() && i < 16; i++) { s.angleMapOut100[i] = ao[i]; s.angleMapOut100_count++; }
-    for (unsigned i = 0; i < ad.size() && i < 16; i++) { s.angleMapDz100[i] = ad[i]; s.angleMapDz100_count++; }
-}
 
 std::string getHMLAnalogOptions()
 {
-    DynamicJsonDocument doc(16384); // two sticks x ~45 fields + angle map arrays
+    DynamicJsonDocument doc(JSON_OBJECT_SIZE(40));
     HMLAnalogOptions& opts = Storage::getInstance().getAddonOptions().hmlAnalogOptions;
     doc["enabled"] = opts.enabled;
     doc["chLX"] = opts.chLX; doc["chLY"] = opts.chLY;
@@ -3601,8 +3490,6 @@ std::string getHMLAnalogOptions()
     doc["lightbarDataPin"] = opts.lightbarPin;
     doc["lightbarBrightness"] = opts.lightbarBrightness;
     doc["lightbarColor"] = opts.lightbarColor;
-    hmlStickToJson(doc.createNestedObject("leftStick"), opts.leftStick);
-    hmlStickToJson(doc.createNestedObject("rightStick"), opts.rightStick);
     return serialize_json(doc);
 }
 
@@ -3610,22 +3497,25 @@ std::string setHMLAnalogOptions()
 {
     DynamicJsonDocument doc = get_post_data();
     HMLAnalogOptions& opts = Storage::getInstance().getAddonOptions().hmlAnalogOptions;
-    opts.enabled = doc["enabled"];
-    opts.chLX = doc["chLX"]; opts.chLY = doc["chLY"];
-    opts.chRX = doc["chRX"]; opts.chRY = doc["chRY"];
-    opts.chPsButton = doc["chPsButton"];
-    opts.psThreshold = doc["psThreshold"];
-    opts.psActiveHigh = doc["psActiveHigh"];
-    opts.ltAdcPin = doc["ltAdcPin"];
-    opts.rtAdcPin = doc["rtAdcPin"];
-    opts.l3Pin = doc["l3Pin"];
-    opts.r3Pin = doc["r3Pin"];
-    opts.chL3 = doc["chL3"];
-    opts.l3Threshold = doc["l3Threshold"];
-    opts.l3ActiveHigh = doc["l3ActiveHigh"];
-    opts.chR3 = doc["chR3"];
-    opts.r3Threshold = doc["r3Threshold"];
-    opts.r3ActiveHigh = doc["r3ActiveHigh"];
+    // Each tab posts only its own fields; the others keep their values
+    readDoc(opts.enabled, doc, "enabled");
+    readDoc(opts.chLX, doc, "chLX");
+    readDoc(opts.chLY, doc, "chLY");
+    readDoc(opts.chRX, doc, "chRX");
+    readDoc(opts.chRY, doc, "chRY");
+    readDoc(opts.chPsButton, doc, "chPsButton");
+    readDoc(opts.psThreshold, doc, "psThreshold");
+    readDoc(opts.psActiveHigh, doc, "psActiveHigh");
+    readDoc(opts.ltAdcPin, doc, "ltAdcPin");
+    readDoc(opts.rtAdcPin, doc, "rtAdcPin");
+    readDoc(opts.l3Pin, doc, "l3Pin");
+    readDoc(opts.r3Pin, doc, "r3Pin");
+    readDoc(opts.chL3, doc, "chL3");
+    readDoc(opts.l3Threshold, doc, "l3Threshold");
+    readDoc(opts.l3ActiveHigh, doc, "l3ActiveHigh");
+    readDoc(opts.chR3, doc, "chR3");
+    readDoc(opts.r3Threshold, doc, "r3Threshold");
+    readDoc(opts.r3ActiveHigh, doc, "r3ActiveHigh");
     if (doc.containsKey("usbHostEnabled")) {
         PeripheralOptions& peripheralOptions = Storage::getInstance().getPeripheralOptions();
         peripheralOptions.blockUSB0.enabled = doc["usbHostEnabled"];
@@ -3635,24 +3525,11 @@ std::string setHMLAnalogOptions()
             dp = 6;
         peripheralOptions.blockUSB0.dp = dp;
     }
-    opts.lightbarEnabled = doc["lightbarEnabled"];
-    opts.has_lightbarEnabled = true;
-    int32_t lbPin = doc.containsKey("lightbarDataPin") ? doc["lightbarDataPin"].as<int32_t>() : opts.lightbarPin;
-    if (opts.lightbarEnabled && !isValidPin(lbPin)) lbPin = 20; // HML default
-    opts.lightbarPin = lbPin;
-    opts.has_lightbarPin = true;
-    if (doc.containsKey("lightbarBrightness")) {
-        opts.lightbarBrightness = doc["lightbarBrightness"];
-        opts.has_lightbarBrightness = true;
-    }
-    if (doc.containsKey("lightbarColor")) {
-        opts.lightbarColor = doc["lightbarColor"];
-        opts.has_lightbarColor = true;
-    }
-    hmlStickFromJson(doc["leftStick"], opts.leftStick);
-    hmlStickFromJson(doc["rightStick"], opts.rightStick);
-    opts.has_leftStick = true;
-    opts.has_rightStick = true;
+    readDoc(opts.lightbarEnabled, doc, "lightbarEnabled");
+    readDoc(opts.lightbarPin, doc, "lightbarDataPin");
+    if (opts.lightbarEnabled && !isValidPin(opts.lightbarPin)) opts.lightbarPin = 20; // HML default
+    readDoc(opts.lightbarBrightness, doc, "lightbarBrightness");
+    readDoc(opts.lightbarColor, doc, "lightbarColor");
     EventManager::getInstance().triggerEvent(new GPStorageSaveEvent(true));
     return serialize_json(doc);
 }
@@ -3691,20 +3568,6 @@ std::string getHMLAnalogRaw()
     return serialize_json(doc);
 }
 
-
-std::string getHMLNoiseSample()
-{
-    // Burst-sample the sticks at rest (~2000 reads) and report per-channel
-    // peak-to-peak noise, used as the stabilization gate band. Blocks the
-    // webconfig loop for well under a second.
-    DynamicJsonDocument doc(JSON_OBJECT_SIZE(40));
-    uint16_t mn[ADS8332_CHANNEL_COUNT], mx[ADS8332_CHANNEL_COUNT];
-    bool ok = HMLAnalogAddon::noiseSample(mn, mx, 2000);
-    doc["valid"] = ok;
-    JsonArray p2p = doc.createNestedArray("p2p");
-    for (int i = 0; i < ADS8332_CHANNEL_COUNT; i++) p2p.add(ok ? (uint16_t)(mx[i] - mn[i]) : 0);
-    return serialize_json(doc);
-}
 
 std::string setHMLMuxProbe()
 {
@@ -4045,7 +3908,6 @@ static const std::pair<const char*, HandlerFuncPtr> handlerFuncs[] =
     { "/api/getHMLAnalogOptions", getHMLAnalogOptions },
 	{ "/api/setHMLAnalogOptions", setHMLAnalogOptions },
 	{ "/api/getHMLAnalogRaw", getHMLAnalogRaw },
-	{ "/api/getHMLNoiseSample", getHMLNoiseSample },
 	{ "/api/setHMLMuxProbe", setHMLMuxProbe },
 	{ "/api/getHeldPins", getHeldPins },
     { "/api/abortGetHeldPins", abortGetHeldPins },

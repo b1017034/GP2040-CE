@@ -21,7 +21,6 @@ import Section from '../Components/Section';
 import HMLLightbarControl from '../Components/HMLLightbarControl';
 import HMLDongleControl from '../Components/HMLDongleControl';
 import HMLDeviceControl from '../Components/HMLDeviceControl';
-import HMLAnalogPage from './HMLAnalogPage';
 import WebApi, { baseButtonMappings } from '../Services/WebApi';
 import AdvancedSOCD, {
 	ADVANCED_SOCD_SLOTS,
@@ -2906,11 +2905,6 @@ export default function SettingsPage() {
 												</Nav.Link>
 											</Nav.Item>
 											<Nav.Item>
-												<Nav.Link eventKey="hmlanalog">
-													スティック設定
-												</Nav.Link>
-											</Nav.Item>
-											<Nav.Item>
 												<Nav.Link eventKey="hmldongle">
 													デバイス設定
 												</Nav.Link>
@@ -3542,12 +3536,9 @@ export default function SettingsPage() {
 													<HMLLightbarControl />
 												</Section>
 											</Tab.Pane>
-											<Tab.Pane eventKey="hmlanalog">
-												<HMLAnalogPage />
-											</Tab.Pane>
 											<Tab.Pane eventKey="hmldongle">
 												<HMLDeviceControl />
-												<Section title="PS5 (P5 General) 認証ドングル">
+												<Section title="PS5 認証ドングル">
 													<HMLDongleControl />
 												</Section>
 											</Tab.Pane>
