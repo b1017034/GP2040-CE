@@ -586,6 +586,11 @@ void GP2040::RebootHotkeys::process(Gamepad* gamepad, bool configMode) {
 			}
 
 			if (time_reached(rebootHotkeysHoldTimeout)) {
+				// Fire once. Asking again on every loop kept pushing the reboot
+				// back until the buttons were let go.
+				active = false;
+				noButtonsPressedTimeout = nil_time;
+				rebootHotkeysHoldTimeout = nil_time;
 				if (btn == webConfigHotkeyMask) {
 					// If we are in webconfig mode we go to gamepad mode and vice versa
 					if ( configMode )
