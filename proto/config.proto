@@ -99,6 +99,8 @@ message GamepadOptions
     optional KeyboardInterfaceXInputMode keyboardInterfaceXInputMode = 69;
     // BirdStrike fields use numbers from 1000 so they never meet upstream's
     optional uint32 usbPollRate = 1000;
+    // Find out the host at power-on and use its mode
+    optional bool autoInputMode = 1001;
 }
 
 message KeyboardMapping

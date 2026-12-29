@@ -38,6 +38,7 @@
 #include "addons/gamepad_usb_host.h"
 #include "addons/he_trigger.h"
 #include "addons/hml_analog.h"
+#include "drivers/hostdetect/HostDetectDriver.h"
 #include "drivers/shared/HMLConfigChannel.h"
 #include "addons/tg16_input.h"
 #include "addons/slider_profile.h"
@@ -49,6 +50,7 @@
 #include "hardware/adc.h"
 #include "hardware/flash.h"
 #include "hardware/sync.h"
+#include "hardware/watchdog.h"
 
 #include "rndis.h"
 
@@ -159,6 +161,9 @@ void GP2040::setup() {
 		reset_usb_boot(0, 0);
 		return;
 	}
+
+	if (bootAction.detectHost)
+		detectHostAndReboot();
 
 	InputMode inputMode = bootAction.inputMode;
 
@@ -413,6 +418,42 @@ void GP2040::getReinitGamepad(Gamepad * gamepad) {
 	}
 }
 
+/**
+ * @brief Find out which host the board is plugged into, make its input mode the current one and reboot into it.
+ *
+ * A host that gives no sign keeps the mode used last. The reboot gives the mode a clean USB start.
+ */
+void GP2040::detectHostAndReboot() {
+	GamepadOptions& gamepadOptions = Storage::getInstance().getGamepadOptions();
+	HostDetectDriver * driver = new HostDetectDriver();
+	driver->initialize();
+	DriverManager::getInstance().setDriver(driver);
+
+	InputMode mode = gamepadOptions.inputMode;
+	switch (driver->run()) {
+		case HostKind::PC:
+			mode = INPUT_MODE_XINPUT;
+			break;
+		case HostKind::PlayStation:
+			// PS5 mode turns into PS4 mode by itself if no PS5 dongle answers
+			mode = PeripheralManager::getInstance().isUSBEnabled(0) ? INPUT_MODE_PS5 : INPUT_MODE_PS4;
+			break;
+		case HostKind::PS3:
+			mode = INPUT_MODE_PS3;
+			break;
+		case HostKind::Switch:
+			mode = INPUT_MODE_SWITCH;
+			break;
+		case HostKind::Unknown:
+			break;
+	}
+	if (mode != gamepadOptions.inputMode) {
+		gamepadOptions.inputMode = mode;
+		Storage::getInstance().save(true);
+	}
+	System::reboot(System::BootMode::GAMEPAD, false);
+}
+
 GP2040::BootAction GP2040::getButtonMappedBootAction() {
 	GamepadOptions& gamepadOptions = Storage::getInstance().getGamepadOptions();
 	// Initialized to the current mode and profile
@@ -424,6 +465,9 @@ GP2040::BootAction GP2040::getButtonMappedBootAction() {
 
 	switch (System::takeBootMode()) {
 		case System::BootMode::GAMEPAD:
+			return bootAction;
+		case System::BootMode::DETECT:
+			bootAction.detectHost = true;
 			return bootAction;
 		case System::BootMode::WEBCONFIG:
 			bootAction.inputMode = InputMode::INPUT_MODE_CONFIG;
@@ -485,6 +529,8 @@ GP2040::BootAction GP2040::getButtonMappedBootAction() {
 			bootAction.inputMode = static_cast<InputMode>(search->second);
 			return bootAction;
 		}
+		// Only at power-on. After a reboot the board is still on the same host.
+		bootAction.detectHost = gamepadOptions.autoInputMode && !watchdog_caused_reboot();
 	}
 	return bootAction;
 }
@@ -513,9 +559,13 @@ GP2040::BootAction GP2040::getGpioMappedBootAction() {
 		case System::BootMode::USB:
 			action.type = BootActionType::ENTER_USB_MODE;
 			break;
+		case System::BootMode::DETECT:
+			action.detectHost = true;
+			break;
 		default: {
 			const Mask_t gpio = Storage::getInstance().getPressedGpios() & buttonGpios;
 			if (gpio == 0) {
+				action.detectHost = gamepad.autoInputMode && !watchdog_caused_reboot();
 				break;
 			} else if (gpio == bootModeOptions.usbModePinMask) {
 				action.type = BootActionType::ENTER_USB_MODE;

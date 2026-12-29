@@ -60,7 +60,7 @@ uint32_t System::getUsedHeap() {
     return mallinfo().uordblks;
 }
 
-void System::reboot(BootMode bootMode) {
+void System::reboot(BootMode bootMode, bool core1Running) {
     // Halt all running USB instances
     USBHostManager::getInstance().shutdown();
 
@@ -73,7 +73,8 @@ void System::reboot(BootMode bootMode) {
 	// PIO-USB host for the PS5 dongle in web-config) it may never answer the
 	// lockout, and an unbounded wait hangs the reboot ("can't leave web-config").
 	// The watchdog reset below resets both cores anyway.
-	multicore_lockout_start_timeout_us(500000);
+	if (core1Running)
+		multicore_lockout_start_timeout_us(500000);
 
     // wait 50ms to prevent web config crashing
     sleep_ms(50);
@@ -94,7 +95,7 @@ System::BootMode System::takeBootMode() {
     }
 
     BootMode bootMode = static_cast<BootMode>(watchdog_hw->scratch[5]);
-    if (bootMode != BootMode::GAMEPAD && bootMode != BootMode::WEBCONFIG && bootMode != BootMode::USB) {
+    if (bootMode != BootMode::GAMEPAD && bootMode != BootMode::WEBCONFIG && bootMode != BootMode::USB && bootMode != BootMode::DETECT) {
         bootMode = BootMode::DEFAULT;
     }
 

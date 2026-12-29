@@ -211,6 +211,7 @@ src/drivers/shared/xsm3/xsm3.c
 src/drivers/astro/AstroDriver.cpp
 src/drivers/egret/EgretDriver.cpp
 src/drivers/hid/HIDDriver.cpp
+src/drivers/hostdetect/HostDetectDriver.cpp
 src/drivers/keyboard/KeyboardDriver.cpp
 src/drivers/mdmini/MDMiniDriver.cpp
 src/drivers/neogeo/NeoGeoDriver.cpp
