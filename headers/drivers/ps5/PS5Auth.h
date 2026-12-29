@@ -89,7 +89,7 @@ public:
     virtual PS5ProxyResult pollProxyGet(uint8_t * buffer, uint16_t & len) { return PS5ProxyResult::Stalled; }
 
     // Per-report signing. submitReport() returns false while a previous
-    // report is still being signed. takeSignedReport() returns true when a
+    // report is still waiting; the provider may take the newer input for it. takeSignedReport() returns true when a
     // signed 64-byte report is ready to send to the console.
     virtual bool submitReport(const PS5Report & report) = 0;
     virtual bool takeSignedReport(uint8_t out[PS5_ENDPOINT_SIZE]) = 0;
