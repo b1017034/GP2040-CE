@@ -20,7 +20,8 @@
 namespace {
 
 // PK_MODE: an InputMode in GamepadOptions, whatever the target's struct
-enum ParamKind : uint8_t { PK_U32, PK_I32, PK_BOOL, PK_MODE };
+// PK_PAD_BOOL: a bool there
+enum ParamKind : uint8_t { PK_U32, PK_I32, PK_BOOL, PK_MODE, PK_PAD_BOOL };
 
 struct ParamDef {
     uint8_t id;         // proto field number
@@ -107,6 +108,7 @@ static const ParamDef globalParams[] = {
     P_SCALAR(GamepadOptions, 26, inputModeB2, PK_MODE),
     P_SCALAR(GamepadOptions, 27, inputModeB3, PK_MODE),
     P_SCALAR(GamepadOptions, 28, inputModeB4, PK_MODE),
+    P_SCALAR(GamepadOptions, 29, autoInputMode, PK_PAD_BOOL),
 };
 
 // target 0/1/2 -> (base pointer, table, table size); returns false if invalid
@@ -145,13 +147,14 @@ static bool readParam(const uint8_t *base, const ParamDef &def, uint8_t index, i
     } else if (index >= def.maxCount) {
         return false;
     }
-    if (def.kind == PK_MODE)
+    if (def.kind == PK_MODE || def.kind == PK_PAD_BOOL)
         base = (const uint8_t *)&Storage::getInstance().getGamepadOptions();
     const uint8_t *p = base + def.offset;
     switch (def.kind) {
     case PK_MODE:
     case PK_U32: out = (int32_t)((const uint32_t *)p)[index]; return true;
     case PK_I32: out = ((const int32_t *)p)[index]; return true;
+    case PK_PAD_BOOL:
     case PK_BOOL: out = ((const bool *)p)[index] ? 1 : 0; return true;
     }
     return false;
@@ -167,12 +170,15 @@ static bool writeParam(uint8_t *base, const ParamDef &def, uint8_t index, int32_
         value = HMLConfigChannel::currentInputMode(value);
         if (value != -1 && !HMLConfigChannel::isSelectableInputMode(value)) return false;
         base = (uint8_t *)&Storage::getInstance().getGamepadOptions();
+    } else if (def.kind == PK_PAD_BOOL) {
+        base = (uint8_t *)&Storage::getInstance().getGamepadOptions();
     }
     uint8_t *p = base + def.offset;
     switch (def.kind) {
     case PK_MODE:
     case PK_U32: ((uint32_t *)p)[index] = (uint32_t)value; break;
     case PK_I32: ((int32_t *)p)[index] = value; break;
+    case PK_PAD_BOOL:
     case PK_BOOL: ((bool *)p)[index] = (value != 0); break;
     }
     if (def.maxCount == 0) {
@@ -239,6 +245,7 @@ void handleSet(const uint8_t *buffer, uint16_t bufsize) {
         System::BootMode mode = System::BootMode::DEFAULT;
         if (buffer[1] == 1) mode = System::BootMode::USB;       // BOOTSEL / UF2
         else if (buffer[1] == 2) mode = System::BootMode::WEBCONFIG;
+        else if (buffer[1] == 3) mode = System::BootMode::DETECT;
         EventManager::getInstance().triggerEvent(new GPRestartEvent(mode));
         break;
     }

@@ -10,7 +10,8 @@
 //     [0]=command
 //       0x01 SET_PARAM: [1]=target [2]=paramId [3]=index [4..7]=value
 //       0x02 SAVE:      persist current RAM config to flash
-//       0x04 REBOOT:    [1]=0 normal, 1 BOOTSEL (UF2), 2 web-config
+//       0x04 REBOOT:    [1]=0 normal, 1 BOOTSEL (UF2), 2 web-config, 3 find out
+//                       the host again (v7)
 //       0x05 SET_INPUT_MODE: [1]=InputMode enum value; saves and reboots
 //       0x03 SELECT:    choose what the next 0x61 GET returns
 //               [1]=0x00 INFO
@@ -65,7 +66,9 @@ constexpr uint8_t REPORT_GET = 0x61;
 //     tenths of a percent, index = slot*10+point), 49 oversampling
 // v6 (pad): P5General (16) is part of PS5; params 25-28 also set the modes the
 //     buttons select when held at boot
-constexpr uint8_t PROTOCOL_VERSION = 6;
+// v7 (pad): global param 29 autoInputMode (find out the host at power-on and
+//     use its mode), REBOOT target 3
+constexpr uint8_t PROTOCOL_VERSION = 7;
 
 // What kind of board the tool is talking to (INFO [10], v4+)
 enum HMLBoardKind : uint8_t {

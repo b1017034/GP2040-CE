@@ -15,6 +15,8 @@
 #include "usbfunctionmanager.h"
 #include "storagemanager.h"
 #include "drivers/shared/USBReportScheduler.h"
+#include "drivers/hostdetect/HostDetectDriver.h"
+#include "hardware/structs/usb.h"
 
 static bool usb_mounted;
 static bool usb_suspended;
@@ -98,6 +100,11 @@ void __not_in_flash_func(tud_event_hook_cb)(uint8_t rhport, uint32_t eventid, bo
 	if (in_isr && eventid == DCD_EVENT_XFER_COMPLETE) {
 		USBReportScheduler::getInstance().onXferCompleteIsr();
 		return; // no USB function follows transfers
+	}
+	if (in_isr && eventid == DCD_EVENT_SETUP_RECEIVED) {
+		uint8_t setup[8];
+		memcpy(setup, (const uint8_t *)(uintptr_t)usb_dpram->setup_packet, sizeof(setup));
+		HostDetectDriver::onSetup(setup);
 	}
 	USBFunctionManager& usbFunctions = USBFunctionManager::getInstance();
 	if (usbFunctions.hasActiveFunctions() || usbFunctions.isXInputAutoDetect())

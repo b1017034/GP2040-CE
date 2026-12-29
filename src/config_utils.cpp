@@ -642,6 +642,7 @@ void ConfigUtils::initUnsetPropertiesWithDefaults(Config& config)
     INIT_UNSET_PROPERTY(config.gamepadOptions, usbProductID, DEFAULT_USB_PRODUCT_ID);
     INIT_UNSET_PROPERTY(config.gamepadOptions, miniMenuGamepadInput, MINI_MENU_GAMEPAD_INPUT);
     INIT_UNSET_PROPERTY(config.gamepadOptions, usbPollRate, DEFAULT_USB_POLL_RATE);
+    INIT_UNSET_PROPERTY(config.gamepadOptions, autoInputMode, false);
     INIT_UNSET_PROPERTY(config.gamepadOptions, keyboardInterfaceEnabled, !!DEFAULT_KEYBOARD_INTERFACE_ENABLED);
     INIT_UNSET_PROPERTY(config.gamepadOptions, keyboardInterfaceXInputMode, DEFAULT_KEYBOARD_INTERFACE_XINPUT_MODE);
 

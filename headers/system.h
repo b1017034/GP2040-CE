@@ -22,11 +22,13 @@ namespace System {
         GAMEPAD = 0x43d566cd,
         WEBCONFIG = 0xe77784a5,
         USB = 0xf737e4e1,
+        DETECT = 0x5b1d93c6, // find out the host again, as at power-on
     };
 
     // Reboots the device and places the supplied BootMode value in a watchdog scratch register
     // This value can be retrieved after reboot by client code, which can then take the required actions
-    void reboot(BootMode bootMode);
+    // core1Running: false while core 1 has not been launched yet
+    void reboot(BootMode bootMode, bool core1Running = true);
     // Retrieves the BootMode value from the watchdog scratch register and resets its value to BootMode::DEFAULT
     BootMode takeBootMode();
 }

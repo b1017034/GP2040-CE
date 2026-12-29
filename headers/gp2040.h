@@ -59,10 +59,12 @@ private:
 			BootActionType type = BootActionType::SET_INPUT_MODE;
 			InputMode inputMode = INPUT_MODE_XINPUT;
 			uint32_t profileNumber = 0;
+			bool detectHost = false; // nobody chose a mode: find out the host
 		};
 
 		BootAction getGpioMappedBootAction();
 		BootAction getButtonMappedBootAction();
+		void detectHostAndReboot();
 
     void getReinitGamepad(Gamepad * gamepad);
 
