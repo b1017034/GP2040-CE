@@ -17,6 +17,8 @@
 //
 class P5GeneralDongle : public PS5USBAuth {
 public:
+    virtual ~P5GeneralDongle();
+
     static constexpr uint16_t VENDOR_ID  = 0x2B81;
     static constexpr uint16_t PRODUCT_ID = 0x0101;
 
@@ -53,6 +55,7 @@ private:
     };
 
     void enterWait(State waitState);
+    bool authTransferActive() const;
 
     State state = State::Idle;
     uint8_t f1Remaining = 0;     // F1 pages still to fetch for this round

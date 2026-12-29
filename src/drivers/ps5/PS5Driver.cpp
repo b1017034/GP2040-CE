@@ -395,9 +395,10 @@ bool PS5Driver::sendUnsigned(bool due) {
 bool PS5Driver::sendSigned(PS5Auth * auth, bool due) {
     bool sent = false;
 
-    // Forward the provider's signed report; hold it if the endpoint is busy.
-    if (!signedOutPending) {
-        signedOutPending = auth->takeSignedReport(signedOut);
+    // Forward the provider's signed report; hold it if the endpoint is busy,
+    // until a newer one replaces it.
+    if (auth->takeSignedReport(signedOut)) {
+        signedOutPending = true;
     }
     if (signedOutPending && tud_hid_ready() && tud_hid_report(0, signedOut, sizeof(signedOut))) {
         signedOutPending = false;

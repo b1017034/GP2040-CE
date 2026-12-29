@@ -8,6 +8,8 @@
 
 #include <string.h>
 
+#include "pio_usb.h"
+
 #include "class/hid/hid.h"
 
 // A dongle GET/SET_REPORT that has not completed within this window is treated
@@ -22,6 +24,19 @@ static constexpr uint64_t P5GENERAL_F2_DELAY_US = 500 * 1000;
 P5GeneralDongle::P5GeneralDongle(uint8_t dev_addr, uint8_t instance) : PS5USBAuth(dev_addr, instance) {
     memset(authBuffer, 0, sizeof(authBuffer));
     memset(transferBuffer, 0, sizeof(transferBuffer));
+    // Every input report makes a round trip through the dongle, which
+    // advertises a slow bInterval. Poll it every 1 ms frame instead.
+    set_interval_override(1);
+}
+
+P5GeneralDongle::~P5GeneralDongle() {
+    set_interval_override(0);
+}
+
+// The dongle does one thing at a time. Signing traffic at 1 ms delays its auth
+// responses, and the console then never activates the controller.
+bool P5GeneralDongle::authTransferActive() const {
+    return state != State::Idle && state != State::RecvF2Delay;
 }
 
 void P5GeneralDongle::enterWait(State waitState) {
@@ -32,7 +47,7 @@ void P5GeneralDongle::enterWait(State waitState) {
 void P5GeneralDongle::process() {
     // Sign the latest input report. Only clear the pending flag once the
     // transfer is queued, so a busy pipe is retried on the next pass.
-    if ( reportPending && hostSendReady() && hostSendReport(pendingReport, sizeof(pendingReport)) ) {
+    if ( reportPending && !authTransferActive() && hostSendReady() && hostSendReport(pendingReport, sizeof(pendingReport)) ) {
         reportPending = false;
     }
 
@@ -115,12 +130,11 @@ bool P5GeneralDongle::setFeature(uint8_t report_id, const uint8_t * buffer, uint
 }
 
 bool P5GeneralDongle::submitReport(const PS5Report & report) {
-    if ( reportPending ) {
-        return false;
-    }
+    // A report still waiting for the pipe takes the newest input
+    const bool accepted = !reportPending;
     memcpy(pendingReport, &report, sizeof(pendingReport));
     reportPending = true;
-    return true;
+    return accepted;
 }
 
 bool P5GeneralDongle::takeSignedReport(uint8_t out[PS5_ENDPOINT_SIZE]) {
@@ -133,10 +147,7 @@ bool P5GeneralDongle::takeSignedReport(uint8_t out[PS5_ENDPOINT_SIZE]) {
 }
 
 void P5GeneralDongle::onReport(const uint8_t * report, uint16_t len) {
-    // Keep the oldest unsent signature; the next one follows on the next pass.
-    if ( reportSigned ) {
-        return;
-    }
+    // Newest signature wins, so unsent ones never queue up as latency
     memset(signedReport, 0, sizeof(signedReport));
     memcpy(signedReport, report, len < sizeof(signedReport) ? len : sizeof(signedReport));
     reportSigned = true;
