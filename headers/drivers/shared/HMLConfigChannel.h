@@ -67,7 +67,7 @@ constexpr uint8_t REPORT_GET = 0x61;
 // v6 (pad): P5General (16) is part of PS5; params 25-28 also set the modes the
 //     buttons select when held at boot
 // v7 (pad): global param 29 autoInputMode (find out the host at power-on and
-//     use its mode), REBOOT target 3
+//     use its mode), REBOOT target 3, INFO [16..47] = firmware version string
 constexpr uint8_t PROTOCOL_VERSION = 7;
 
 // What kind of board the tool is talking to (INFO [10], v4+)

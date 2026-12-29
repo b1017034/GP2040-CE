@@ -12,6 +12,7 @@
 #include "addons/hml_analog.h"
 #include "config.pb.h"
 #include "BoardConfig.h"
+#include "version.h"
 
 #ifndef HML_ANALOG_ENABLED
 #define HML_ANALOG_ENABLED 0
@@ -278,6 +279,7 @@ uint16_t handleGet(uint8_t *buffer, uint16_t reqlen) {
         buffer[8] = DUMP_PER_PAGE;
         buffer[9] = (uint8_t)Storage::getInstance().getGamepadOptions().inputMode;
         buffer[10] = HML_BOARD_PAD;
+        strncpy((char *)buffer + 16, GP2040VERSION, 32);
         break;
     }
     case 0x01: { // RAW: live ADC channels + processed stick output
