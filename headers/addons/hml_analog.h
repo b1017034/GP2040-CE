@@ -9,6 +9,7 @@
 #include "GamepadEnums.h"
 #include <ADS8332.h>
 #include "NeoPico.h"
+#include "addons/hml_snapback.h"
 
 #ifndef HML_ANALOG_ENABLED
 #define HML_ANALOG_ENABLED 0
@@ -69,11 +70,10 @@ struct HMLStickState {
     uint32_t rawHistT[HML_RAW_HIST] = {0};
     uint8_t rawHead = 0;
     uint8_t rawCount = 0;
-    // snapback filter state (return-phase low-pass)
-    float snapX = 0.0f;
-    float snapY = 0.0f;
+    // snapback filter state
+    HMLSnapAxis snapX;
+    HMLSnapAxis snapY;
     HMLRcCache rcCache;
-    HMLRcCache snapCache;
     // noise gate: last held raw counts (Firebird-style stabilization)
     uint16_t heldX = 0;
     uint16_t heldY = 0;

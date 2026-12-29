@@ -244,16 +244,6 @@ static float __not_in_flash_func(rcAlpha)(HMLRcCache& c, float k, float strength
     return 1.0f - expf(c.logKeep * dtMs);
 }
 
-// Snapback filter approximation: RC low-pass (same formula as the positive RC
-// filter, R = strength*5) applied only while the axis is returning toward /
-// crossing center, so press response is untouched
-static float __not_in_flash_func(snapbackAxis)(float v, float& filt, bool returningGate, float alpha) {
-    bool returning = returningGate && ((v * filt < 0.0f) || (fabsf(v) < fabsf(filt)));
-    if (returning) filt += (v - filt) * alpha;
-    else filt = v;
-    return filt;
-}
-
 // FireBird 角度補正 map: enabled entries (in -> out, snap deadzone) remap the
 // angle piecewise-linearly around the circle. Angles in degrees, 0=up, cw.
 static float __not_in_flash_func(applyAngleMap)(const HMLStickOptions& s, float ang) {
@@ -392,15 +382,15 @@ void __not_in_flash_func(HMLAnalogAddon::processStick)(const void* stickOptsV, H
     st.rawHead = (uint8_t)((st.rawHead + 1) % HML_RAW_HIST);
     if (st.rawCount < HML_RAW_HIST) st.rawCount++;
 
-    // Snapback filter: damp only the return-to-center phase (approximation of
-    // FireBird's snapback filter; strength 0 = off)
+    // Snapback filter: cut the bounce past center after a release (0 = off)
     if (s.rcSnapback > 0) {
-        float a = rcAlpha(st.snapCache, 100.0f, (float)s.rcSnapback * 5.0f, dtMs);
-        fx = snapbackAxis(fx, st.snapX, true, a);
-        fy = snapbackAxis(fy, st.snapY, true, a);
+        const HMLSnapParams p((float)std::min<uint32_t>(s.rcSnapback, 100));
+        const float vx = fx;
+        fx = hmlSnapback(st.snapX, p, vx, rawX, fy, rawY, st.snapY, dtMs);
+        fy = hmlSnapback(st.snapY, p, fy, rawY, vx, rawX, st.snapX, dtMs);
     } else {
-        st.snapX = fx;
-        st.snapY = fy;
+        st.snapX = HMLSnapAxis();
+        st.snapY = HMLSnapAxis();
     }
 
     // FireBird 入力スケール: per-direction gain (100 = calibrated range)
