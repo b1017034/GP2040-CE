@@ -3,7 +3,7 @@ V=cq.Vector; B=cq.Solid.makeBox
 Z_FL=float(sys.argv[1]); R_OUT=15.0
 RW,ST,PITCH,GAP,OV=3.0,1.6,34.0,2.5,0.5
 ZC=(Z_FL+4.5)/2
-ring=cq.importers.importStep('ring/scuf-impact-ring/parts/IR0_orig.step').val()
+ring=cq.importers.importStep('source/IR0_orig.step').val()
 yb=R_OUT+GAP+RW/2          # bar at y=0, ring centres at y=+-yb
 acc=B(2*PITCH+8,RW,RW,V(-4,-RW/2,ZC-RW/2))
 for row,sy in ((0,1),(1,-1)):

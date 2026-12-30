@@ -33,4 +33,4 @@ import glob,os
 for f in glob.glob('var/jlc/A_*'): os.remove(f)
 for C in (1,2,3): runner([O+f'PIN_C{C}_D{D}_L{L}.step' for D in (5.2,5.8,6.4) for L in (5,7,10)],f'var/jlc/A{C}_pins_claw{C}_9')
 runner([O+f'GNS_slider_{t}_Z{z}.step' for t in ('G1','G2','G3') for z in (2.5,2.85,3.2)]+[O+'GNS_guide_M2.step'],'var/jlc/B_GNS_10')
-runner([O+f'FB_head_Z{z}.step' for z in (3.5,3.8,4.1)]+['win/fbbase/fb-a-star-spacer-base.step',O+'GNS_guide_M2.step'],'var/jlc/C_FB_5')
+runner([O+f'FB_head_Z{z}.step' for z in (3.5,3.8,4.1)]+['source/fb-a-star-spacer-base.step',O+'GNS_guide_M2.step'],'var/jlc/C_FB_5')

@@ -1,6 +1,6 @@
 # Variation set (one order). Open-top notch + single bottom claw. Variants cover jack height, pin diameter, pin length, switch gap.
 import cadquery as cq
-P='gns/docs/hardware/3d/controller-fn-spacers/parts/'
+P='source/'
 B=cq.Solid.makeBox; V=cq.Vector
 def exp(s,n,d='var/out'):
     s=s.clean(); assert len(s.Solids())==1,(n,len(s.Solids()))
@@ -28,7 +28,7 @@ def gns_slider(name,JZ,JX=-5.0,YF=4.4):
     s=s.cut(B(SL,1.25,20,V(JX-SL/2,YF-WALL-1.25,-5)))                   # cavity for claw
     return s
 def fb_head(JZ,JX=93.0,YF=-85.5):
-    h=cq.importers.importStep('win/fbbase/fb-a-star-spacer-head.step').val()
+    h=cq.importers.importStep('source/fb-a-star-spacer-head.step').val()
     h=h.cut(B(40,2,20,V(70,YF-2,-5))).fuse(B(95.4-80.6,WALL,6.58-1.68,V(80.6,YF,1.68)))
     h=h.fuse(B(96.2-95.1,3.5,6.58-1.68,V(95.1,YF,1.68)))
     h=h.cut(B(SL,WALL+0.02,20,V(JX-SL/2,YF-0.01,JZ-LEDGE)))

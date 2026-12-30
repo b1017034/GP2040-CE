@@ -1,6 +1,6 @@
 import cadquery as cq
 V=cq.Vector; imp=lambda n: cq.importers.importStep(f'var/out/{n}.step').val()
-g=imp('GNS_guide_M2'); base=cq.importers.importStep('win/fbbase/fb-a-star-spacer-base.step').val()
+g=imp('GNS_guide_M2'); base=cq.importers.importStep('source/fb-a-star-spacer-base.step').val()
 bad=0
 for C,D in [(c,d) for c in (1,2,3) for d in (5.2,5.8,6.4)]:
     pin=imp(f'PIN_C{C}_D{D}_L5')
